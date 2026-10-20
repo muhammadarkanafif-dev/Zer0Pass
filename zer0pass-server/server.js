@@ -16,8 +16,11 @@ const { WebSocketServer, WebSocket } = require('ws');
 // ─────────────────────────────────────────────
 //  Ephemeral Memory State (RAM only – never persisted)
 //  rooms: Map<roomId: string, Set<WebSocket>>
+//  graceTimeouts: Map<roomId: string, NodeJS.Timeout>
 // ─────────────────────────────────────────────
 const rooms = new Map();
+const graceTimeouts = new Map();
+const GRACE_PERIOD_MS = 90_000; // 90 seconds reconnect window
 
 // ─────────────────────────────────────────────
 //  Anti-Brute-Force Rate Limiter (Pure RAM)
@@ -78,9 +81,9 @@ function relayToPartner(ws, roomId, payload) {
 
 // ─────────────────────────────────────────────
 //  Cleanup: remove a peer from its room
-//  Notifies remaining partner; deletes room if empty
+//  isDeliberate: true on LEAVE_ROOM (immediate purge), false on unexpected drop (90s grace)
 // ─────────────────────────────────────────────
-function cleanupPeer(ws) {
+function cleanupPeer(ws, isDeliberate = false) {
   const roomId = ws._zer0passRoomId;
   if (!roomId) return;
 
@@ -93,24 +96,57 @@ function cleanupPeer(ws) {
   peers.delete(ws);
   ws._zer0passRoomId = null;
 
-  if (peers.size === 0) {
-    // Room is empty – purge from memory
+  if (isDeliberate) {
+    // Deliberate exit: clear grace timer and purge room immediately
+    if (graceTimeouts.has(roomId)) {
+      clearTimeout(graceTimeouts.get(roomId));
+      graceTimeouts.delete(roomId);
+    }
+
+    for (const partner of peers) {
+      safeSend(partner, {
+        type: 'PEER_DISCONNECTED',
+        code: 'PEER_DISCONNECTED',
+        message: 'Remote peer terminated the connection.',
+      });
+      partner._zer0passRoomId = null;
+    }
     rooms.delete(roomId);
     return;
   }
 
-  // Notify the remaining partner that the remote peer disconnected
-  for (const partner of peers) {
-    safeSend(partner, {
-      type: 'PEER_DISCONNECTED',
-      code: 'PEER_DISCONNECTED',
-      message: 'Remote peer terminated the connection.',
-    });
-    partner._zer0passRoomId = null;
+  // Unexpected disconnect (signal drop): start 90s grace period for auto-resume
+  if (graceTimeouts.has(roomId)) {
+    clearTimeout(graceTimeouts.get(roomId));
   }
 
-  // Room no longer useful after partner notification – purge
-  rooms.delete(roomId);
+  const timeout = setTimeout(() => {
+    graceTimeouts.delete(roomId);
+    const currentPeers = rooms.get(roomId);
+    if (currentPeers) {
+      for (const partner of currentPeers) {
+        safeSend(partner, {
+          type: 'PEER_DISCONNECTED',
+          code: 'GRACE_PERIOD_EXPIRED',
+          message: 'Remote peer did not reconnect within 90-second grace period.',
+        });
+        partner._zer0passRoomId = null;
+      }
+      rooms.delete(roomId);
+    }
+  }, GRACE_PERIOD_MS);
+
+  graceTimeouts.set(roomId, timeout);
+
+  // Notify surviving partner to pause and await auto-reconnect
+  for (const partner of peers) {
+    safeSend(partner, {
+      type: 'PEER_CONNECTION_INTERRUPTED',
+      code: 'PEER_CONNECTION_INTERRUPTED',
+      roomId,
+      message: 'Remote peer connection interrupted. Awaiting auto-reconnect grace period (90s)...',
+    });
+  }
 }
 
 // ─────────────────────────────────────────────
@@ -134,12 +170,16 @@ function handleMessage(ws, raw) {
 
       // Clean up previous room if this socket already belonged to one
       if (ws._zer0passRoomId) {
-        cleanupPeer(ws);
+        cleanupPeer(ws, true);
       }
 
       // If a stale room with the same ID exists (e.g. refresh race),
       // clean it up first so memory is never leaked.
       if (rooms.has(roomId)) {
+        if (graceTimeouts.has(roomId)) {
+          clearTimeout(graceTimeouts.get(roomId));
+          graceTimeouts.delete(roomId);
+        }
         const stale = rooms.get(roomId);
         for (const peer of stale) {
           if (peer !== ws) {
@@ -209,6 +249,56 @@ function handleMessage(ws, raw) {
       break;
     }
 
+    // ── REJOIN_ROOM (Zero-Touch Auto-Reconnect) ─────────────
+    case 'REJOIN_ROOM': {
+      if (!roomId) return;
+      const ip = ws._remoteAddress || '127.0.0.1';
+
+      if (isRateLimited(ip)) {
+        safeSend(ws, {
+          type: 'ERROR',
+          code: 'RATE_LIMITED',
+          message: 'Too many failed attempts. Wait 60s.',
+        });
+        return;
+      }
+
+      const peers = rooms.get(roomId);
+      if (!peers) {
+        safeSend(ws, {
+          type: 'ERROR',
+          code: 'ROOM_NOT_FOUND',
+          message: 'Target room token has expired or does not exist.',
+        });
+        return;
+      }
+
+      if (peers.size < 2) {
+        // Cancel grace period countdown
+        if (graceTimeouts.has(roomId)) {
+          clearTimeout(graceTimeouts.get(roomId));
+          graceTimeouts.delete(roomId);
+        }
+
+        peers.add(ws);
+        ws._zer0passRoomId = roomId;
+
+        safeSend(ws, { type: 'REJOIN_SUCCESS', roomId });
+
+        // Notify BOTH peers that link is restored so WebRTC renegotiation begins
+        for (const peer of peers) {
+          safeSend(peer, { type: 'PEER_REJOINED', roomId });
+        }
+      } else {
+        safeSend(ws, {
+          type: 'ERROR',
+          code: 'ROOM_FULL',
+          message: 'Room already occupied.',
+        });
+      }
+      break;
+    }
+
     // ── SDP_OFFER / SDP_ANSWER / ICE_CANDIDATE (pure relay) ──
     case 'SDP_OFFER':
     case 'SDP_ANSWER':
@@ -223,7 +313,7 @@ function handleMessage(ws, raw) {
       if (!ws._zer0passRoomId && roomId) {
         ws._zer0passRoomId = roomId;
       }
-      cleanupPeer(ws);
+      cleanupPeer(ws, true); // true = deliberate exit
       break;
     }
 

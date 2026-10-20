@@ -183,13 +183,19 @@ Dokumen ini merupakan cetak biru arsitektur (*architectural blueprint*) untuk ev
   3. Pada perangkat penerima, sistem membunyikan audio klik taktis, memunculkan modal overlay enkripsi, dan menyediakan tombol `[ INGEST TO CLIPBOARD ]`.
   4. Begitu disalin ke clipboard, timer pembersih 15 detik aktif. Setelah 15 detik, teks otomatis dihapus dari memori RAM dan clipboard penerima dibersihkan (*zeroized*).
 
-### 7.5 Drag-and-Drop Folder (On-the-Fly Zero-Compression Bundle)
-- **Recursive Virtual Tree Reader:**
-  - Memanfaatkan `DataTransferItem.webkitGetAsEntry()` untuk menelusuri seluruh hierarki sub-direktori saat pengguna melakukan drag-and-drop satu atau beberapa folder ke dropzone.
-  - Sistem menyusun struktur berkas secara virtual ke dalam manifest ringan `DirectoryTreeManifest` tanpa perlu memakan waktu kompresi CPU untuk membuat arsip `.zip` atau `.tar`.
-- **Hierarchical Direct-to-Disk Reconstruction:**
-  - Transmitter mengalirkan berkas satu per satu dengan menyertakan path relatif (contoh: `src/backend/auth/jwt.rs`).
-  - Receiver menggunakan File System Access API (`window.showDirectoryPicker()`) untuk memperoleh *handle* folder induk lokal dan membuat sub-direktori secara otomatis seiring data tiba, langsung tersimpan di disk lokal tanpa batasan RAM.
+### 7.5 Drag-and-Drop Folder (Zero-Compression RAW Folder Bundle) — [STATUS: IMPLEMENTED & ACTIVE // GELOMBANG 2]
+- **Recursive Directory Traversal (`folderArchive.ts`):**
+  - Menggunakan `webkitGetAsEntry()` untuk mendeteksi berkas biasa atau direktori secara rekursif.
+  - Mengimplementasikan pembacaan batch berulang (*infinite loop batch reader*) pada `FileSystemDirectoryReader.readEntries()` hingga menghasilkan array kosong `[]`, secara tuntas melenyapkan bug klasik limit 100 berkas di peramban Chromium/WebKit.
+- **Zero-Compression ZIP STORE Builder (100% RAW):**
+  - Mengonstruksi arsip ZIP standar menggunakan metode kompresi 0 (`STORE` / 0% Kompresi / Bit-for-bit RAW).
+  - Alokasi memori zero-copy: Objek `File` dan `Blob` asli dirakit langsung sebagai bagian komponen dalam konstruktor `Blob`, sehingga tidak menduplikasi isi berkas di RAM pengguna.
+  - Header ZIP (Local File Header `0x04034b50`, Central Directory `0x02014b50`, dan EOCD `0x06054b50`) diproduksi secara murni menggunakan `Uint8Array` dan `DataView` tanpa ketergantungan library npm eksternal apa pun.
+  - Setiap berkas di dalam bundle dihitung nilai CRC-32-nya secara streaming via `integrity.ts`.
+- **Integrasi Antarmuka:**
+  - Dropzone mendukung drag-and-drop folder maupun campuran berkas & folder.
+  - Disediakan tombol taktis ganda `[ + PILIH BERKAS / + FILES ]` dan `[ + PILIH FOLDER / + FOLDER ]` (menggunakan atribut `webkitdirectory`).
+  - Baris berkas folder bundle menampilkan badge khusus: `[ RAW FOLDER // X FILES // 0% COMPRESSION ]`.
 
 ### 7.6 RAW Screen-Cast (Share Screen Resolusi 4K Tanpa Kompresi Server)
 - **P2P Zero-Relay Screen Stream:**
@@ -200,12 +206,22 @@ Dokumen ini merupakan cetak biru arsitektur (*architectural blueprint*) untuk ev
   - Latensi ultra-rendah (< 100 ms pada jaringan lokal/fiber optic) dengan ketajaman piksel teks terminal/source code sempurna.
   - Dilengkapi fitur koordinasi kursor interaktif taktis (*telemetry cursor overlay*) yang dikirimkan melalui DataChannel kontrol.
 
-### 7.7 Resume-able P2P Transfer (Stateful Block Parity Sync)
-- **Block & Chunk Hierarchy:**
-  - Setiap berkas dibagi menjadi unit blok logis sebesar 1 MB (`BLOCK_SIZE`), yang masing-masing terdiri atas 16 chunk biner berukuran 64 KB (`CHUNK_SIZE`).
-  - Sisi penerima memelihara array bitmask penerimaan blok (*Received Block Bitmap*).
-- **Interruption Resilience & Auto-Resync:**
-  - Jika koneksi WebRTC terputus akibat gangguan sinyal nirkabel (roaming Wi-Fi ke seluler), state transfer tidak di-abort. Sistem memasuki fase `TRANSMISSION_PAUSED // RECONNECTING`.
-  - Begitu signaling berhasil menyambungkan kembali tunnel WebRTC, penerima mengirim paket kontrol `RESUME_REQUEST { fileId, lastVerifiedBlock, blockBitmap }`.
-  - Pengirim melompat langsung ke offset byte yang belum diterima (`file.slice(offset)`), menghemat bandwidth dan waktu tanpa harus mengulang pengiriman berkas dari 0%.
+### 7.7 Zero-Touch Auto-Reconnect & Auto-Resume P2P Engine — [STATUS: IMPLEMENTED & ACTIVE // GELOMBANG 2]
+- **Server Reconnect Grace Period (`server.js`):**
+  - Server membedakan antara keluar sengaja (`LEAVE_ROOM`) dan pemutusan sinyal mendadak (`ws.on('close')` tanpa `LEAVE_ROOM`).
+  - Pemutusan sengaja langsung menghancurkan kamar detik itu juga.
+  - Pemutusan mendadak menahan kamar dalam masa tenggang (*grace period*) selama 90 detik dan mengirimkan sinyal `PEER_CONNECTION_INTERRUPTED` ke peer yang masih bertahan.
+  - Peer yang terputus dapat mengirim sinyal `REJOIN_ROOM { roomId, role }` dalam kurun waktu <90 detik untuk menyambung kembali, memicu event `PEER_REJOINED` bagi kedua peer untuk otomatis melakukan renegosiasi WebRTC (`SDP Offer/Answer/ICE`).
+- **File Retention di RAM Pengirim & Penerima:**
+  - Sisi pengirim menyimpan berkas aktif di dalam `activeSenderFilesRef` dengan kunci deterministik fingerprint `${file.name}_${file.size}_${file.lastModified}`.
+  - Sisi penerima menyimpan chunk yang telah diterima beserta state CRC-32 berjalan di dalam `partialReceiverBuffersRef`.
+  - Gangguan jaringan tidak mengeluarkan pengguna dari Mode B dan tidak mereset antrean berkas; status berkas diubah menjadi `INTERRUPTED` (UI: `TERJEDA (SINYAL PUTUS) — MENUNGGU AUTO-RESUME @ XX%`).
+  - Klien menjalankan loop auto-reconnect WebSocket di latar belakang setiap 2.5 detik.
+- **Zero-Touch Byte-Accurate Auto-Resume Handshake:**
+  - Begitu `RTCDataChannel` kembali terbuka, pengirim otomatis memeriksa berkas berstatus `INTERRUPTED` dan mengirimkan paket `FILE_META`.
+  - Penerima memeriksa buffer parsial dan membalas dengan `FILE_OFFSET_ACK { offsetBytes }`.
+  - Pengirim memotong berkas mulai dari `offsetBytes` (`file.slice(offsetBytes)`), menyamakan state CRC-32 awal, dan langsung melanjutkan transmisi 64KB chunk dari posisi byte terakhir hingga 100% selesai.
+  - Kartu antrean menampilkan badge taktis `[ AUTO-RESUMED @ XX% ]`.
+- **Kontrol Manual Taktis [ PAUSE ] & [ RESUME ]:**
+  - Tersedia tombol interaktif `[ PAUSE / JEDA ]` saat transmisi berlangsung dan `[ RESUME / LANJUTKAN ]` saat transmisi dijeda/terputus, memberikan otoritas penuh kepada pengguna untuk mengatur prioritas transfer.
 

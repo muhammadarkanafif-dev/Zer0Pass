@@ -15,6 +15,7 @@ import {
   Cpu,
   FileX2,
   Flame,
+  FolderArchive,
   FolderOpen,
   HardDrive,
   Link,
@@ -46,6 +47,11 @@ import {
   isPotentiallyDangerousFile,
   updateCrc32,
 } from './utils/integrity'
+import {
+  createUncompressedFolderBundle,
+  extractFilesFromDataTransfer,
+  extractFilesFromDirectoryInput,
+} from './utils/folderArchive'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -64,14 +70,19 @@ interface FileQueueItem {
   fileSize: number
   fileType: string
   progress: number
-  status: 'QUEUED' | 'TRANSFERRING' | 'COMPLETED' | 'FAILED' | 'QUARANTINED'
+  status: 'QUEUED' | 'TRANSFERRING' | 'COMPLETED' | 'FAILED' | 'QUARANTINED' | 'INTERRUPTED' | 'PAUSED'
   direction: 'OUTBOUND' | 'INBOUND'
   file?: File // only for OUTBOUND
+  fingerprint?: string
   crc32?: string
   expectedCrc32?: string
   quarantineReason?: 'DANGEROUS_FILE' | 'INTEGRITY_MISMATCH'
   isForceSaved?: boolean
   isDiscarded?: boolean
+  isFolderBundle?: boolean
+  bundleFileCount?: number
+  isResumed?: boolean
+  resumedFromOffset?: number
 }
 
 type ErrorKey = keyof TranslationSchema['errors']
@@ -331,13 +342,50 @@ export default function App() {
 
   // ── File transfer state ───────────────────────────────────────────────────
   const inboundChunksRef = useRef<ArrayBuffer[]>([])
-  const inboundMetaRef = useRef<{ fileId: string; fileName: string; fileSize: number; fileType: string } | null>(null)
+  const inboundMetaRef = useRef<{
+    fileId: string
+    fingerprint?: string
+    fileName: string
+    fileSize: number
+    fileType: string
+    isFolderBundle?: boolean
+    bundleFileCount?: number
+  } | null>(null)
   const inboundReceivedRef = useRef(0)
   const outboundQueueRef = useRef<FileQueueItem[]>([])
   const isSendingRef = useRef(false)
   const outboundCrcRef = useRef<number>(createCrc32State())
   const inboundCrcRef = useRef<number>(createCrc32State())
   const quarantinedBlobsRef = useRef<Map<string, { blob: Blob; fileName: string }>>(new Map())
+
+  // ── Wave 2: Active Sender & Partial Receiver Retention Maps ───────────────
+  const activeSenderFilesRef = useRef<Map<string, {
+    file: File
+    transferId: string
+    isFolderBundle?: boolean
+    bundleFileCount?: number
+  }>>(new Map())
+
+  const partialReceiverBuffersRef = useRef<Map<string, {
+    chunks: ArrayBuffer[]
+    receivedBytes: number
+    crcState: number
+    totalBytes: number
+    fileName: string
+    fileType: string
+    transferId: string
+    isFolderBundle?: boolean
+    bundleFileCount?: number
+  }>>(new Map())
+
+  const isExplicitDisconnectRef = useRef(false)
+  const isNetworkInterruptedRef = useRef(false)
+  const [isNetworkInterrupted, setIsNetworkInterrupted] = useState(false)
+  const pausedFileIdsRef = useRef<Set<string>>(new Set())
+
+  // ── Wave 2: RAW Folder Bundling State ─────────────────────────────────────
+  const [isBundlingFolder, setIsBundlingFolder] = useState(false)
+  const [bundlingCount, setBundlingCount] = useState(0)
 
   // ── Throttling timestamp refs ─────────────────────────────────────────────
   const lastOutboundUpdateRef = useRef<number>(0)
@@ -359,6 +407,7 @@ export default function App() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
   const [bufferUsage, setBufferUsage] = useState(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const folderInputRef = useRef<HTMLInputElement>(null)
   const fileQueueEndRef = useRef<HTMLDivElement>(null)
 
   // Reactive translated error message
@@ -518,10 +567,15 @@ export default function App() {
   }, [isSessionActive])
 
   // ─────────────────────────────────────────────────────────────────────────
-  //  Reset / Cleanup
+  //  Reset / Cleanup & Interruption Handler
   // ─────────────────────────────────────────────────────────────────────────
 
+  const getFileFingerprint = useCallback((file: { name: string; size: number; lastModified?: number }) => {
+    return `${file.name}_${file.size}_${file.lastModified || 0}`
+  }, [])
+
   const fullReset = useCallback((keepError?: ErrorDescriptor | null) => {
+    isExplicitDisconnectRef.current = true
     dcRef.current?.close()
     dcRef.current = null
     pcRef.current?.close()
@@ -536,6 +590,11 @@ export default function App() {
     lastOutboundUpdateRef.current = 0
     lastInboundUpdateRef.current = 0
     quarantinedBlobsRef.current.clear()
+    activeSenderFilesRef.current.clear()
+    partialReceiverBuffersRef.current.clear()
+    pausedFileIdsRef.current.clear()
+    isNetworkInterruptedRef.current = false
+    setIsNetworkInterrupted(false)
     outboundCrcRef.current = createCrc32State()
     inboundCrcRef.current = createCrc32State()
 
@@ -564,11 +623,29 @@ export default function App() {
     else setActiveError(null)
   }, [updateRole])
 
+  const handleNetworkInterrupted = useCallback(() => {
+    if (isExplicitDisconnectRef.current) return
+    if (isNetworkInterruptedRef.current) return
+    isNetworkInterruptedRef.current = true
+    setIsNetworkInterrupted(true)
+
+    // Halt sending loop
+    isSendingRef.current = false
+
+    // Mark active transferring files in fileQueue as INTERRUPTED
+    setFileQueue((prev) =>
+      prev.map((q) =>
+        q.status === 'TRANSFERRING' ? { ...q, status: 'INTERRUPTED' } : q
+      )
+    )
+  }, [])
+
   // ─────────────────────────────────────────────────────────────────────────
   //  User Disconnect & Session Termination Handler
   // ─────────────────────────────────────────────────────────────────────────
 
   const handleDisconnect = useCallback(() => {
+    isExplicitDisconnectRef.current = true
     // 1. Send instant abort signal to peer via DataChannel
     if (dcRef.current && dcRef.current.readyState === 'open') {
       try {
@@ -594,6 +671,7 @@ export default function App() {
     if (isSessionActive) {
       setIsConfirmExitOpen(true)
     } else {
+      isExplicitDisconnectRef.current = true
       handleDisconnect()
     }
   }, [isSessionActive, handleDisconnect])
@@ -677,7 +755,26 @@ export default function App() {
   const sendNextChunk = useCallback(
     (item: FileQueueItem, offset: number, resolve: () => void) => {
       const dc = dcRef.current
-      if (!dc || dc.readyState !== 'open' || !item.file) { resolve(); return }
+      if (!dc || dc.readyState !== 'open' || !item.file) {
+        if (!isExplicitDisconnectRef.current && offset < item.fileSize) {
+          item.resumedFromOffset = offset
+          item.status = 'INTERRUPTED'
+          setFileQueue((prev) =>
+            prev.map((q) =>
+              q.fileId === item.fileId ? { ...q, status: 'INTERRUPTED', resumedFromOffset: offset } : q
+            )
+          )
+        }
+        resolve()
+        return
+      }
+
+      if (isNetworkInterruptedRef.current || pausedFileIdsRef.current.has(item.fileId)) {
+        item.resumedFromOffset = offset
+        resolve()
+        return
+      }
+
       if (offset >= item.fileSize) { resolve(); return }
 
       const waitForDrain = (cb: () => void) => {
@@ -686,9 +783,14 @@ export default function App() {
       }
 
       waitForDrain(() => {
+        if (!dcRef.current || dcRef.current.readyState !== 'open' || isNetworkInterruptedRef.current || pausedFileIdsRef.current.has(item.fileId)) {
+          resolve()
+          return
+        }
+
         const slice = item.file!.slice(offset, offset + CHUNK_SIZE)
         slice.arrayBuffer().then((buf) => {
-          if (!dcRef.current || dcRef.current.readyState !== 'open') {
+          if (!dcRef.current || dcRef.current.readyState !== 'open' || isNetworkInterruptedRef.current || pausedFileIdsRef.current.has(item.fileId)) {
             resolve()
             return
           }
@@ -702,19 +804,21 @@ export default function App() {
           const isLastChunk = sent >= item.fileSize
           const now = performance.now()
 
+          item.resumedFromOffset = sent
+
           // Throttled UI state update (BYPASS on last chunk to guarantee accurate 100%)
           if (isLastChunk || now - lastOutboundUpdateRef.current >= THROTTLE_INTERVAL_MS) {
             lastOutboundUpdateRef.current = now
             setBufferUsage(dcRef.current.bufferedAmount)
             setFileQueue((prev) =>
               prev.map((q) =>
-                q.fileId === item.fileId ? { ...q, progress, status: 'TRANSFERRING' } : q
+                q.fileId === item.fileId ? { ...q, progress, status: 'TRANSFERRING', resumedFromOffset: sent } : q
               )
             )
           }
 
           sendNextChunkRef.current?.(item, offset + CHUNK_SIZE, resolve)
-        })
+        }).catch(() => resolve())
       })
     },
     []
@@ -733,30 +837,67 @@ export default function App() {
     dc.bufferedAmountLowThreshold = BUFFER_HIGH
 
     while (outboundQueueRef.current.length > 0) {
+      if (!dcRef.current || dcRef.current.readyState !== 'open' || isNetworkInterruptedRef.current) {
+        break
+      }
+
       const item = outboundQueueRef.current[0]
       if (!item.file) { outboundQueueRef.current.shift(); continue }
 
-      // Reset outbound CRC32 state for this file
-      outboundCrcRef.current = createCrc32State()
+      if (pausedFileIdsRef.current.has(item.fileId)) {
+        break
+      }
+
+      const fingerprint = item.fingerprint || getFileFingerprint(item.file)
+      activeSenderFilesRef.current.set(fingerprint, {
+        file: item.file,
+        transferId: item.fileId,
+        isFolderBundle: item.isFolderBundle,
+        bundleFileCount: item.bundleFileCount,
+      })
+
+      const startOffset = item.resumedFromOffset || 0
+
+      // Fast-forward or initialize CRC32 state
+      if (startOffset === 0) {
+        outboundCrcRef.current = createCrc32State()
+      } else {
+        let crc = createCrc32State()
+        const headSlice = item.file.slice(0, startOffset)
+        const headBuf = await headSlice.arrayBuffer()
+        crc = updateCrc32(crc, new Uint8Array(headBuf))
+        outboundCrcRef.current = crc
+      }
 
       dc.send(JSON.stringify({
-        type: 'FILE_START',
+        type: startOffset > 0 ? 'FILE_RESUME' : 'FILE_START',
         fileId: item.fileId,
+        fingerprint,
         fileName: item.fileName,
         fileSize: item.fileSize,
         fileType: item.fileType,
+        isFolderBundle: item.isFolderBundle,
+        bundleFileCount: item.bundleFileCount,
+        offsetBytes: startOffset,
       }))
 
-      await new Promise<void>((resolve) => sendNextChunk(item, 0, resolve))
+      await new Promise<void>((resolve) => sendNextChunk(item, startOffset, resolve))
+
+      if (isNetworkInterruptedRef.current || pausedFileIdsRef.current.has(item.fileId)) {
+        break
+      }
 
       const expectedHash = finalizeCrc32(outboundCrcRef.current)
 
-      dc.send(JSON.stringify({
-        type: 'FILE_END',
-        fileId: item.fileId,
-        expectedHash,
-        totalBytes: item.fileSize,
-      }))
+      if (dcRef.current && dcRef.current.readyState === 'open') {
+        dc.send(JSON.stringify({
+          type: 'FILE_END',
+          fileId: item.fileId,
+          fingerprint,
+          expectedHash,
+          totalBytes: item.fileSize,
+        }))
+      }
 
       // BYPASS throttle: strictly set progress to 100%, status COMPLETED, and record computed CRC32
       setFileQueue((prev) =>
@@ -765,12 +906,13 @@ export default function App() {
         )
       )
       lastOutboundUpdateRef.current = 0
+      activeSenderFilesRef.current.delete(fingerprint)
       outboundQueueRef.current.shift()
     }
 
     isSendingRef.current = false
     setBufferUsage(0)
-  }, [sendNextChunk])
+  }, [sendNextChunk, getFileFingerprint])
 
   // ─────────────────────────────────────────────────────────────────────────
   //  DataChannel setup (shared for both roles)
@@ -785,17 +927,49 @@ export default function App() {
         setIsQrModalOpen(false)
         setPhase('CONNECTED')
         phaseRef.current = 'CONNECTED'
+        setIsNetworkInterrupted(false)
+        isNetworkInterruptedRef.current = false
+
+        // ── Wave 2 Zero-Touch Auto-Resume Trigger for Transmitter ──────────
+        if (roleRef.current === 'TRANSMITTER') {
+          const interrupted = outboundQueueRef.current.find(
+            (q) => q.status === 'INTERRUPTED' || q.status === 'TRANSFERRING'
+          )
+          if (interrupted && interrupted.file) {
+            const fingerprint = interrupted.fingerprint || getFileFingerprint(interrupted.file)
+            dc.send(JSON.stringify({
+              type: 'FILE_META',
+              fileId: interrupted.fileId,
+              fingerprint,
+              fileName: interrupted.fileName,
+              fileSize: interrupted.fileSize,
+              fileType: interrupted.fileType,
+              isFolderBundle: interrupted.isFolderBundle,
+              bundleFileCount: interrupted.bundleFileCount,
+            }))
+          } else {
+            processSendQueue()
+          }
+        }
       }
 
       dc.onclose = () => {
+        if (isExplicitDisconnectRef.current) {
+          fullReset()
+          return
+        }
         if (phaseRef.current === 'CONNECTED' || phaseRef.current === 'HANDSHAKE') {
-          fullReset({ key: 'peerClosedDc' })
+          handleNetworkInterrupted()
         }
       }
 
       dc.onerror = () => {
-        if (phaseRef.current === 'CONNECTED' || phaseRef.current === 'HANDSHAKE') {
+        if (isExplicitDisconnectRef.current) {
           fullReset({ key: 'dcError' })
+          return
+        }
+        if (phaseRef.current === 'CONNECTED' || phaseRef.current === 'HANDSHAKE') {
+          handleNetworkInterrupted()
         }
       }
 
@@ -808,6 +982,22 @@ export default function App() {
           inboundChunksRef.current.push(ev.data)
           inboundReceivedRef.current += ev.data.byteLength
           const meta = inboundMetaRef.current
+
+          // Store in partialReceiverBuffersRef for auto-resume
+          if (meta.fingerprint) {
+            partialReceiverBuffersRef.current.set(meta.fingerprint, {
+              chunks: inboundChunksRef.current,
+              receivedBytes: inboundReceivedRef.current,
+              crcState: inboundCrcRef.current,
+              totalBytes: meta.fileSize,
+              fileName: meta.fileName,
+              fileType: meta.fileType,
+              transferId: meta.fileId,
+              isFolderBundle: meta.isFolderBundle,
+              bundleFileCount: meta.bundleFileCount,
+            })
+          }
+
           const progress = Math.min(
             100,
             Math.round((inboundReceivedRef.current / meta.fileSize) * 100)
@@ -842,7 +1032,14 @@ export default function App() {
         // ── QUEUE_ANNOUNCEMENT: pre-populate inbound queue with QUEUED status
         if (type === 'QUEUE_ANNOUNCEMENT') {
           const { files } = msg as {
-            files: Array<{ fileId: string; fileName: string; fileSize: number; fileType: string }>
+            files: Array<{
+              fileId: string
+              fileName: string
+              fileSize: number
+              fileType: string
+              isFolderBundle?: boolean
+              bundleFileCount?: number
+            }>
           }
           setFileQueue((prev) => {
             const existingIds = new Set(prev.map((q) => q.fileId))
@@ -856,6 +1053,8 @@ export default function App() {
                 progress: 0,
                 status: 'QUEUED',
                 direction: 'INBOUND',
+                isFolderBundle: f.isFolderBundle,
+                bundleFileCount: f.bundleFileCount,
               }))
             return [...prev, ...newItems]
           })
@@ -863,27 +1062,176 @@ export default function App() {
         }
 
         if (type === 'FILE_START') {
-          const { fileId, fileName, fileSize, fileType } = msg as {
-            fileId: string; fileName: string; fileSize: number; fileType: string
+          const { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount } = msg as {
+            fileId: string
+            fingerprint?: string
+            fileName: string
+            fileSize: number
+            fileType: string
+            isFolderBundle?: boolean
+            bundleFileCount?: number
           }
           inboundChunksRef.current = []
           inboundReceivedRef.current = 0
           inboundCrcRef.current = createCrc32State()
-          inboundMetaRef.current = { fileId, fileName, fileSize, fileType }
+          inboundMetaRef.current = { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount }
           lastInboundUpdateRef.current = 0
+
+          if (fingerprint) {
+            partialReceiverBuffersRef.current.delete(fingerprint)
+          }
+
           // Update existing QUEUED item to TRANSFERRING, or add if not announced
           setFileQueue((prev) => {
             const exists = prev.find((q) => q.fileId === fileId)
             if (exists) {
               return prev.map((q) =>
-                q.fileId === fileId ? { ...q, progress: 0, status: 'TRANSFERRING' } : q
+                q.fileId === fileId ? { ...q, progress: 0, status: 'TRANSFERRING', isFolderBundle, bundleFileCount } : q
               )
             }
             return [
               ...prev,
-              { fileId, fileName, fileSize, fileType, progress: 0, status: 'TRANSFERRING', direction: 'INBOUND' },
+              { fileId, fileName, fileSize, fileType, progress: 0, status: 'TRANSFERRING', direction: 'INBOUND', isFolderBundle, bundleFileCount, fingerprint },
             ]
           })
+          return
+        }
+
+        if (type === 'FILE_RESUME') {
+          const { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount, offsetBytes } = msg as {
+            fileId: string
+            fingerprint?: string
+            fileName: string
+            fileSize: number
+            fileType: string
+            isFolderBundle?: boolean
+            bundleFileCount?: number
+            offsetBytes: number
+          }
+          const saved = fingerprint ? partialReceiverBuffersRef.current.get(fingerprint) : null
+          if (saved) {
+            inboundChunksRef.current = saved.chunks
+            inboundReceivedRef.current = saved.receivedBytes
+            inboundCrcRef.current = saved.crcState
+          } else {
+            inboundChunksRef.current = []
+            inboundReceivedRef.current = 0
+            inboundCrcRef.current = createCrc32State()
+          }
+          inboundMetaRef.current = { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount }
+          lastInboundUpdateRef.current = 0
+
+          const progress = Math.min(100, Math.round(((offsetBytes || 0) / fileSize) * 100))
+
+          setFileQueue((prev) => {
+            const exists = prev.find((q) => q.fileId === fileId)
+            if (exists) {
+              return prev.map((q) =>
+                q.fileId === fileId ? {
+                  ...q,
+                  progress,
+                  status: 'TRANSFERRING',
+                  isResumed: (offsetBytes || 0) > 0,
+                  resumedFromOffset: offsetBytes,
+                  isFolderBundle,
+                  bundleFileCount,
+                } : q
+              )
+            }
+            return [
+              ...prev,
+              { fileId, fileName, fileSize, fileType, progress, status: 'TRANSFERRING', direction: 'INBOUND', isResumed: (offsetBytes || 0) > 0, resumedFromOffset: offsetBytes, isFolderBundle, bundleFileCount, fingerprint },
+            ]
+          })
+          return
+        }
+
+        if (type === 'FILE_META') {
+          const { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount } = msg as {
+            fileId: string
+            fingerprint: string
+            fileName: string
+            fileSize: number
+            fileType: string
+            isFolderBundle?: boolean
+            bundleFileCount?: number
+          }
+          const saved = partialReceiverBuffersRef.current.get(fingerprint)
+          const offsetBytes = (saved && saved.receivedBytes > 0 && saved.receivedBytes < fileSize)
+            ? saved.receivedBytes
+            : 0
+
+          if (saved && offsetBytes > 0) {
+            inboundChunksRef.current = saved.chunks
+            inboundReceivedRef.current = saved.receivedBytes
+            inboundCrcRef.current = saved.crcState
+            inboundMetaRef.current = { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount }
+          }
+
+          if (dcRef.current && dcRef.current.readyState === 'open') {
+            dcRef.current.send(JSON.stringify({
+              type: 'FILE_OFFSET_ACK',
+              fileId,
+              fingerprint,
+              offsetBytes,
+            }))
+          }
+          return
+        }
+
+        if (type === 'FILE_OFFSET_ACK') {
+          const { fileId, offsetBytes } = msg as { fileId: string; fingerprint: string; offsetBytes: number }
+          const item = outboundQueueRef.current.find((q) => q.fileId === fileId)
+          if (item) {
+            item.resumedFromOffset = offsetBytes
+            item.isResumed = offsetBytes > 0
+            item.status = 'TRANSFERRING'
+          }
+          setFileQueue((prev) =>
+            prev.map((q) =>
+              q.fileId === fileId
+                ? {
+                    ...q,
+                    status: 'TRANSFERRING',
+                    isResumed: offsetBytes > 0,
+                    resumedFromOffset: offsetBytes,
+                    progress: Math.round((offsetBytes / q.fileSize) * 100),
+                  }
+                : q
+            )
+          )
+          processSendQueue()
+          return
+        }
+
+        if (type === 'FILE_PAUSE') {
+          const { fileId } = msg as { fileId: string }
+          pausedFileIdsRef.current.add(fileId)
+          setFileQueue((prev) =>
+            prev.map((q) => (q.fileId === fileId ? { ...q, status: 'PAUSED' } : q))
+          )
+          return
+        }
+
+        if (type === 'FILE_RESUME_REQUEST') {
+          const { fileId } = msg as { fileId: string }
+          pausedFileIdsRef.current.delete(fileId)
+          if (roleRef.current === 'TRANSMITTER') {
+            const item = outboundQueueRef.current.find((q) => q.fileId === fileId)
+            if (item && item.file && dcRef.current && dcRef.current.readyState === 'open') {
+              const fingerprint = item.fingerprint || getFileFingerprint(item.file)
+              dcRef.current.send(JSON.stringify({
+                type: 'FILE_META',
+                fileId: item.fileId,
+                fingerprint,
+                fileName: item.fileName,
+                fileSize: item.fileSize,
+                fileType: item.fileType,
+                isFolderBundle: item.isFolderBundle,
+                bundleFileCount: item.bundleFileCount,
+              }))
+            }
+          }
           return
         }
 
@@ -954,6 +1302,11 @@ export default function App() {
             )
           }
 
+          // Clean up partial buffer from retention map upon completion
+          if (meta.fingerprint) {
+            partialReceiverBuffersRef.current.delete(meta.fingerprint)
+          }
+
           // Free inbound chunks array from RAM
           inboundChunksRef.current = []
           inboundMetaRef.current = null
@@ -986,7 +1339,7 @@ export default function App() {
         }
       }
     },
-    [fullReset]
+    [fullReset, getFileFingerprint, handleNetworkInterrupted, processSendQueue]
   )
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -1010,15 +1363,22 @@ export default function App() {
     }
 
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'closed') {
-        if (phaseRef.current === 'CONNECTED' || phaseRef.current === 'HANDSHAKE') {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        if (isExplicitDisconnectRef.current) {
           fullReset({ key: 'remotePeerConnClosed' })
+          return
         }
+        if (phaseRef.current === 'CONNECTED' || phaseRef.current === 'HANDSHAKE') {
+          handleNetworkInterrupted()
+        }
+      } else if (pc.connectionState === 'connected') {
+        setIsNetworkInterrupted(false)
+        isNetworkInterruptedRef.current = false
       }
     }
 
     return pc
-  }, [fullReset])
+  }, [fullReset, handleNetworkInterrupted])
 
   const drainIceCandidateQueue = useCallback(async (pc: RTCPeerConnection) => {
     const queue = iceCandidatesQueueRef.current
@@ -1058,6 +1418,43 @@ export default function App() {
           const pc = createPeerConnection()
           pc.ondatachannel = ({ channel }) => { setupDataChannel(channel) }
         }
+        return
+      }
+
+      // ── PEER_CONNECTION_INTERRUPTED (Wave 2 Grace Period Notification) ─
+      if (type === 'PEER_CONNECTION_INTERRUPTED') {
+        handleNetworkInterrupted()
+        return
+      }
+
+      // ── PEER_REJOINED (Wave 2 Auto-Renegotiate WebRTC) ─────────────────
+      if (type === 'PEER_REJOINED') {
+        setIsNetworkInterrupted(false)
+        isNetworkInterruptedRef.current = false
+        if (roleRef.current === 'TRANSMITTER') {
+          pcRef.current?.close()
+          const pc = createPeerConnection()
+          const dc = pc.createDataChannel('zer0pass-pipe', { ordered: true })
+          setupDataChannel(dc)
+          const offer = await pc.createOffer()
+          await pc.setLocalDescription(offer)
+          wsRef.current?.send(JSON.stringify({
+            type: 'SDP_OFFER',
+            roomId: roomIdRef.current,
+            sdp: pc.localDescription,
+          }))
+        } else if (roleRef.current === 'RECEIVER') {
+          pcRef.current?.close()
+          const pc = createPeerConnection()
+          pc.ondatachannel = ({ channel }) => { setupDataChannel(channel) }
+        }
+        return
+      }
+
+      // ── REJOIN_SUCCESS (Wave 2 Successfully Reconnected) ───────────────
+      if (type === 'REJOIN_SUCCESS') {
+        setPhase('CONNECTED')
+        phaseRef.current = 'CONNECTED'
         return
       }
 
@@ -1103,7 +1500,12 @@ export default function App() {
 
       // ── PEER_DISCONNECTED (Remote peer left or closed connection) ──────
       if (type === 'PEER_DISCONNECTED') {
-        fullReset({ key: 'peerDisconnected' })
+        const { code } = msg as { code?: string }
+        if (code === 'GRACE_PERIOD_EXPIRED') {
+          fullReset({ key: 'graceExpired' })
+        } else {
+          fullReset({ key: 'peerDisconnected' })
+        }
         return
       }
 
@@ -1137,11 +1539,11 @@ export default function App() {
         return
       }
     },
-    [createPeerConnection, setupDataChannel, drainIceCandidateQueue, fullReset, updateRole]
+    [createPeerConnection, setupDataChannel, drainIceCandidateQueue, fullReset, updateRole, handleNetworkInterrupted]
   )
 
   // ─────────────────────────────────────────────────────────────────────────
-  //  WebSocket connection (auto-connect + auto-reconnect every 3s)
+  //  WebSocket connection (auto-connect + auto-reconnect every 2.5s)
   // ─────────────────────────────────────────────────────────────────────────
 
   useEffect(() => {
@@ -1157,6 +1559,17 @@ export default function App() {
         ws.onopen = () => {
           if (!unmounted) {
             setSignalingOnline(true)
+
+            // Wave 2: Zero-touch auto-reconnect if returning from signal loss
+            if (roomIdRef.current && (phaseRef.current === 'CONNECTED' || isNetworkInterruptedRef.current) && !isExplicitDisconnectRef.current) {
+              ws.send(JSON.stringify({
+                type: 'REJOIN_ROOM',
+                roomId: roomIdRef.current,
+                role: roleRef.current,
+              }))
+              return
+            }
+
             if (pendingJoinRoomRef.current) {
               const target = pendingJoinRoomRef.current
               pendingJoinRoomRef.current = null
@@ -1170,7 +1583,9 @@ export default function App() {
         ws.onclose = () => {
           if (!unmounted) {
             setSignalingOnline(false)
-            if (roleRef.current === 'RECEIVER' && phaseRef.current === 'HANDSHAKE') {
+            if (phaseRef.current === 'CONNECTED' && !isExplicitDisconnectRef.current) {
+              handleNetworkInterrupted()
+            } else if (roleRef.current === 'RECEIVER' && phaseRef.current === 'HANDSHAKE') {
               setPhase('ERROR')
               phaseRef.current = 'ERROR'
               setActiveError({ key: 'signalingConnFailed', param: SIGNALING_URL })
@@ -1179,7 +1594,7 @@ export default function App() {
               setRoomId(null)
               roomIdRef.current = null
             }
-            retryTimer = setTimeout(connect, 3000)
+            retryTimer = setTimeout(connect, 2500)
           }
         }
 
@@ -1187,7 +1602,7 @@ export default function App() {
       } catch {
         if (!unmounted) {
           setSignalingOnline(false)
-          retryTimer = setTimeout(connect, 3000)
+          retryTimer = setTimeout(connect, 2500)
         }
       }
     }
@@ -1201,7 +1616,7 @@ export default function App() {
       if (retryTimer) clearTimeout(retryTimer)
       wsRef.current?.close()
     }
-  }, [handleSignalingMessage, updateRole])
+  }, [handleSignalingMessage, updateRole, handleNetworkInterrupted])
 
   // ─────────────────────────────────────────────────────────────────────────
   //  User actions
@@ -1255,55 +1670,170 @@ export default function App() {
     handleJoinRoom(joinInput)
   }
 
+  const handleFilesAdd = useCallback(
+    (itemsToAdd: { file: File; isFolderBundle?: boolean; bundleFileCount?: number }[]) => {
+      if (!dcRef.current || itemsToAdd.length === 0) return
+      const toAdd: FileQueueItem[] = []
+      const oversizedFiles: string[] = []
+
+      itemsToAdd.forEach(({ file, isFolderBundle, bundleFileCount }) => {
+        if (file.size > MAX_FILE_SIZE) {
+          oversizedFiles.push(file.name)
+          return
+        }
+        const fileId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+        const fingerprint = getFileFingerprint(file)
+
+        // Retain in activeSenderFilesRef for zero-touch auto-resume
+        activeSenderFilesRef.current.set(fingerprint, {
+          file,
+          transferId: fileId,
+          isFolderBundle,
+          bundleFileCount,
+        })
+
+        const item: FileQueueItem = {
+          fileId,
+          fileName: file.name,
+          fileSize: file.size,
+          fileType: file.type,
+          progress: 0,
+          status: 'QUEUED',
+          direction: 'OUTBOUND',
+          file,
+          fingerprint,
+          isFolderBundle,
+          bundleFileCount,
+        }
+        toAdd.push(item)
+        outboundQueueRef.current.push(item)
+      })
+
+      if (oversizedFiles.length) {
+        setActiveError({ key: 'maxCapacityExceeded', param: oversizedFiles.join(', ') })
+      }
+      if (toAdd.length) {
+        setFileQueue((prev) => [...prev, ...toAdd])
+
+        // ── Send QUEUE_ANNOUNCEMENT to peer so receiver sees QUEUED items instantly
+        const dc = dcRef.current
+        if (dc && dc.readyState === 'open') {
+          dc.send(JSON.stringify({
+            type: 'QUEUE_ANNOUNCEMENT',
+            files: toAdd.map(({ fileId, fileName, fileSize, fileType, isFolderBundle, bundleFileCount }) => ({
+              fileId, fileName, fileSize, fileType, isFolderBundle, bundleFileCount,
+            })),
+          }))
+        }
+
+        processSendQueue()
+      }
+    },
+    [getFileFingerprint, processSendQueue]
+  )
+
   const handleFileSelect = (files: FileList | null) => {
     if (!files || !dcRef.current) return
-    const toAdd: FileQueueItem[] = []
-    const oversizedFiles: string[] = []
+    const items = Array.from(files).map((file) => ({ file }))
+    handleFilesAdd(items)
+  }
 
-    Array.from(files).forEach((file) => {
-      if (file.size > MAX_FILE_SIZE) {
-        oversizedFiles.push(file.name)
+  const handleFolderSelect = async (files: FileList | null) => {
+    if (!files || files.length === 0 || !dcRef.current) return
+    try {
+      setIsBundlingFolder(true)
+      setBundlingCount(files.length)
+      const { entries, folderName } = extractFilesFromDirectoryInput(files)
+      if (entries.length === 0) {
+        setIsBundlingFolder(false)
         return
       }
-      const item: FileQueueItem = {
-        fileId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-        fileName: file.name,
-        fileSize: file.size,
-        fileType: file.type,
-        progress: 0,
-        status: 'QUEUED',
-        direction: 'OUTBOUND',
-        file,
-      }
-      toAdd.push(item)
-      outboundQueueRef.current.push(item)
-    })
-
-    if (oversizedFiles.length) {
-      setActiveError({ key: 'maxCapacityExceeded', param: oversizedFiles.join(', ') })
-    }
-    if (toAdd.length) {
-      setFileQueue((prev) => [...prev, ...toAdd])
-
-      // ── Send QUEUE_ANNOUNCEMENT to peer so receiver sees QUEUED items instantly
-      const dc = dcRef.current
-      if (dc && dc.readyState === 'open') {
-        dc.send(JSON.stringify({
-          type: 'QUEUE_ANNOUNCEMENT',
-          files: toAdd.map(({ fileId, fileName, fileSize, fileType }) => ({
-            fileId, fileName, fileSize, fileType,
-          })),
-        }))
-      }
-
-      processSendQueue()
+      const bundle = await createUncompressedFolderBundle(folderName, entries)
+      setIsBundlingFolder(false)
+      handleFilesAdd([{
+        file: bundle.bundleFile,
+        isFolderBundle: true,
+        bundleFileCount: bundle.fileCount,
+      }])
+    } catch (err) {
+      console.error('[FOLDER_BUNDLE] Failed to bundle folder:', err)
+      setIsBundlingFolder(false)
     }
   }
 
-  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault()
-    handleFileSelect(e.dataTransfer.files)
+    if (!dcRef.current) return
+
+    if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
+      try {
+        const { entries, hasDirectory, topFolderName } = await extractFilesFromDataTransfer(e.dataTransfer.items)
+        if (hasDirectory) {
+          if (entries.length === 0) return
+          setIsBundlingFolder(true)
+          setBundlingCount(entries.length)
+          const folderName = topFolderName || 'Folder'
+          const bundle = await createUncompressedFolderBundle(folderName, entries)
+          setIsBundlingFolder(false)
+          handleFilesAdd([{
+            file: bundle.bundleFile,
+            isFolderBundle: true,
+            bundleFileCount: bundle.fileCount,
+          }])
+          return
+        } else if (entries.length > 0) {
+          handleFilesAdd(entries.map((item) => ({ file: item.file })))
+          return
+        }
+      } catch (err) {
+        console.error('[DROP_HANDLER] Error extracting entries:', err)
+        setIsBundlingFolder(false)
+      }
+    }
+
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleFileSelect(e.dataTransfer.files)
+    }
   }
+
+  const handlePause = useCallback((fileId: string) => {
+    pausedFileIdsRef.current.add(fileId)
+    setFileQueue((prev) =>
+      prev.map((q) => (q.fileId === fileId ? { ...q, status: 'PAUSED' } : q))
+    )
+    if (dcRef.current && dcRef.current.readyState === 'open') {
+      dcRef.current.send(JSON.stringify({ type: 'FILE_PAUSE', fileId }))
+    }
+  }, [])
+
+  const handleResume = useCallback((fileId: string) => {
+    pausedFileIdsRef.current.delete(fileId)
+    setFileQueue((prev) =>
+      prev.map((q) => (q.fileId === fileId ? { ...q, status: 'TRANSFERRING' } : q))
+    )
+    if (roleRef.current === 'TRANSMITTER') {
+      const item = outboundQueueRef.current.find((q) => q.fileId === fileId)
+      if (item && item.file && dcRef.current && dcRef.current.readyState === 'open') {
+        const fingerprint = item.fingerprint || getFileFingerprint(item.file)
+        dcRef.current.send(JSON.stringify({
+          type: 'FILE_META',
+          fileId: item.fileId,
+          fingerprint,
+          fileName: item.fileName,
+          fileSize: item.fileSize,
+          fileType: item.fileType,
+          isFolderBundle: item.isFolderBundle,
+          bundleFileCount: item.bundleFileCount,
+        }))
+      } else {
+        processSendQueue()
+      }
+    } else if (roleRef.current === 'RECEIVER') {
+      if (dcRef.current && dcRef.current.readyState === 'open') {
+        dcRef.current.send(JSON.stringify({ type: 'FILE_RESUME_REQUEST', fileId }))
+      }
+    }
+  }, [getFileFingerprint, processSendQueue])
 
   const handleAllowSave = useCallback((fileId: string) => {
     const quarantined = quarantinedBlobsRef.current.get(fileId)
@@ -1782,155 +2312,224 @@ export default function App() {
             MODE B: Active Tactical Workspace (CONNECTED)
         ══════════════════════════════════════════════════════════════ */}
         {isConnected && (
-          <main className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-zinc-200 dark:divide-zinc-700/90 animate-mode-snap min-w-0 w-full">
+          <main className="flex flex-col animate-mode-snap min-w-0 w-full">
+            {/* 2-Column Tactical Workspaces */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-zinc-200 dark:divide-zinc-700/90 min-w-0 w-full flex-1">
 
-            {/* Panel Kiri: DATA_PIPELINE — File Transfer */}
-            <section className="lg:col-span-6 p-4 sm:p-6 lg:p-7 flex flex-col gap-3.5 sm:gap-4 bg-white dark:bg-zinc-950/60 min-w-0">
-              <div className="flex items-center justify-between border-b border-zinc-200 dark:border-emerald-500/20 pb-3 flex-wrap gap-2 min-w-0">
-                <div className="min-w-0">
-                  <div className="text-[11px] font-bold tracking-wider text-emerald-700 dark:text-emerald-400 truncate">{t.modeB.dispatchTitle}</div>
-                  <div className="text-xs text-zinc-600 dark:text-zinc-400 font-medium truncate">{t.modeB.dispatchSubtitle}</div>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400 animate-pulse shadow-[0_0_6px_rgba(16,185,129,0.6)]" />
-                  <span className="text-[10px] text-emerald-700 dark:text-emerald-400 font-bold tracking-wider">{t.modeB.badgeSynced}</span>
-                  <span className="text-zinc-300 dark:text-zinc-700">|</span>
-                  <span className="text-[10px] text-zinc-500 font-mono">{roomId}</span>
-                </div>
-              </div>
-
-              {/* Payload Metrics Bar */}
-              <PayloadMetricsBar fileQueue={fileQueue} t={t.modeB.metrics} />
-
-              {/* Drop zone */}
-              <div
-                role="button"
-                tabIndex={0}
-                aria-label={t.modeB.dropzone.ariaLabel}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={handleDrop}
-                onClick={() => fileInputRef.current?.click()}
-                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click() }}
-                className={[
-                  'border border-dashed border-zinc-300 dark:border-zinc-700 rounded-sm p-4 sm:p-6',
-                  'flex flex-col items-center justify-center gap-1.5 text-center cursor-pointer min-w-0',
-                  'transition-all duration-100 ease-out group',
-                  'hover:border-emerald-600/50 hover:bg-emerald-50/40 hover:shadow-xs dark:hover:border-emerald-500/50 dark:hover:shadow-[0_0_14px_rgba(16,185,129,0.15)] dark:hover:bg-emerald-500/5',
-                ].join(' ')}
-              >
-                <FolderOpen size={18} strokeWidth={1.75} className="text-zinc-400 group-hover:text-emerald-700 dark:text-zinc-600 dark:group-hover:text-emerald-400 transition-colors duration-100 shrink-0" />
-                <span className="text-[11px] text-zinc-600 group-hover:text-zinc-900 dark:text-zinc-500 dark:group-hover:text-zinc-300 transition-colors duration-100 break-words">
-                  {t.modeB.dropzone.title} <span className="text-zinc-400 dark:text-zinc-600">{t.modeB.dropzone.orClick}</span>
-                </span>
-                <span className="text-[10px] text-zinc-400 dark:text-zinc-600">{t.modeB.dropzone.maxFileSize}</span>
-              </div>
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  handleFileSelect(e.target.files)
-                  e.target.value = ''
-                }}
-              />
-
-              {/* File queue list with Industrial Scrollbar + auto-scroll */}
-              <div className="industrial-scrollbar flex-1 space-y-2 min-h-[90px] max-h-[260px] sm:max-h-[320px] overflow-y-auto min-w-0">
-                {fileQueue.length === 0 ? (
-                  <div className="h-full flex flex-col items-center justify-center text-center py-6">
-                    <FileX2 size={20} strokeWidth={1.75} className="text-zinc-400 dark:text-zinc-700 mb-2" />
-                    <span className="text-[11px] text-zinc-500 dark:text-zinc-600">{t.modeB.queue.emptyNotice}</span>
+              {/* Panel Kiri: DATA_PIPELINE — File Transfer */}
+              <section className="lg:col-span-6 p-4 sm:p-6 lg:p-7 flex flex-col gap-3.5 sm:gap-4 bg-white dark:bg-zinc-950/60 min-w-0">
+                <div className="flex items-center justify-between border-b border-zinc-200 dark:border-emerald-500/20 pb-3 flex-wrap gap-2 min-w-0">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-bold tracking-wider text-emerald-700 dark:text-emerald-400 truncate">{t.modeB.dispatchTitle}</div>
+                    <div className="text-xs text-zinc-600 dark:text-zinc-400 font-medium truncate">{t.modeB.dispatchSubtitle}</div>
                   </div>
-                ) : (
-                  fileQueue.map((item) => (
-                    <FileQueueRow
-                      key={item.fileId}
-                      fileName={item.fileName}
-                      fileSize={item.fileSize}
-                      progress={item.progress}
-                      status={item.status}
-                      direction={item.direction}
-                      crc32={item.crc32}
-                      expectedCrc32={item.expectedCrc32}
-                      quarantineReason={item.quarantineReason}
-                      isForceSaved={item.isForceSaved}
-                      isDiscarded={item.isDiscarded}
-                      onAllowSave={() => handleAllowSave(item.fileId)}
-                      onDiscard={() => handleDiscard(item.fileId)}
-                      onForceSave={() => handleForceSave(item.fileId)}
-                      t={t.modeB.queue}
-                    />
-                  ))
-                )}
-                <div ref={fileQueueEndRef} />
-              </div>
-
-              {/* Disconnect Action Button */}
-              <ActionButton
-                label={t.modeB.btnDisconnect}
-                icon={Unplug}
-                variant="danger"
-                onClick={requestDisconnect}
-                className="mt-auto w-full min-w-0"
-              />
-            </section>
-
-            {/* Panel Kanan: TERMINAL_COMMS — Ephemeral Chat */}
-            <section className="lg:col-span-6 p-4 sm:p-6 lg:p-7 flex flex-col gap-3.5 sm:gap-4 bg-white dark:bg-zinc-950/60 min-w-0">
-              <div className="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-700/90 pb-3 flex-wrap gap-2 min-w-0">
-                <div className="min-w-0">
-                  <div className="text-[11px] font-bold tracking-wider text-zinc-800 dark:text-zinc-300 truncate">{t.modeB.terminalTitle}</div>
-                  <div className="text-xs text-zinc-600 dark:text-zinc-400 font-medium truncate">{t.modeB.terminalSubtitle}</div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400 animate-pulse shadow-[0_0_6px_rgba(16,185,129,0.6)]" />
+                    <span className="text-[10px] text-emerald-700 dark:text-emerald-400 font-bold tracking-wider">{t.modeB.badgeSynced}</span>
+                    <span className="text-zinc-300 dark:text-zinc-700">|</span>
+                    <span className="text-[10px] text-zinc-500 font-mono">{roomId}</span>
+                  </div>
                 </div>
-                <span className="text-[10px] text-zinc-500 border border-zinc-300 dark:text-zinc-600 dark:border-zinc-700/60 px-1.5 py-0.5 rounded-none uppercase tracking-widest shrink-0">{t.modeB.badgeMsg}</span>
-              </div>
 
-              {/* Modular Chat Terminal Box */}
-              <ChatTerminalBox
-                messages={chatMessages}
-                onSendMessage={handleSendMessage}
-                onBeamClipboard={handleBeamClipboard}
-                onCopyAndShred={handleCopyAndShred}
-                onShred={handleShred}
-                isConnected={isConnected}
-                t={t.modeB.chat}
-              />
+                {/* Payload Metrics Bar */}
+                <PayloadMetricsBar fileQueue={fileQueue} t={t.modeB.metrics} />
 
-              {/* Session info strip */}
-              <div className="border border-zinc-200 bg-zinc-50 dark:border-zinc-700/90 dark:bg-zinc-900/40 rounded-sm p-3 text-[10px] text-zinc-500 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 min-w-0">
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 min-w-0">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="uppercase tracking-wider text-zinc-500">{t.modeB.sessionInfo.activePeerLink}</span>
-                    <span className="text-emerald-700 dark:text-emerald-400 font-bold truncate font-mono">{roomId}</span>
-                  </div>
-                  <span className="text-zinc-300 dark:text-zinc-700 hidden sm:inline">|</span>
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <Lock size={11} strokeWidth={1.75} className="text-emerald-700/70 dark:text-emerald-500/60 shrink-0" />
-                    <span className="text-zinc-600 dark:text-zinc-400 font-semibold truncate tracking-wider">{t.modeB.sessionInfo.netStatus}</span>
-                  </div>
-                  <span className="text-zinc-300 dark:text-zinc-700 hidden sm:inline">|</span>
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="uppercase tracking-wider text-zinc-500">{t.modeB.sessionInfo.roleLabel}</span>
-                    <span className="text-zinc-800 dark:text-zinc-300 font-semibold uppercase tracking-wider px-1.5 py-0.5 border border-zinc-300 dark:border-zinc-700 rounded-none text-[9px]">
-                      {role === 'TRANSMITTER' ? t.modeB.sessionInfo.roleTransmitter : role === 'RECEIVER' ? t.modeB.sessionInfo.roleReceiver : '—'}
+                {/* Network Interruption Alert */}
+                {isNetworkInterrupted && (
+                  <div className="border border-amber-500/60 bg-amber-500/10 dark:bg-amber-500/15 p-2.5 rounded-sm flex items-center justify-between gap-2.5 animate-pulse min-w-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <WifiOff size={15} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                      <span className="text-[11px] font-mono font-bold text-amber-700 dark:text-amber-400 truncate">
+                        {t.modeB.networkInterrupted}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-mono text-amber-600 dark:text-amber-300 uppercase tracking-widest shrink-0">
+                      {t.modeB.reconnectingMesh}
                     </span>
                   </div>
+                )}
+
+                {/* Bundling Progress Banner */}
+                {isBundlingFolder && (
+                  <div className="border border-cyan-500/60 bg-cyan-500/10 dark:bg-cyan-500/15 p-2.5 rounded-sm flex items-center justify-between gap-2.5 animate-pulse min-w-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FolderArchive size={15} className="text-cyan-600 dark:text-cyan-400 shrink-0" />
+                      <span className="text-[11px] font-mono font-bold text-cyan-700 dark:text-cyan-400 truncate">
+                        {t.modeB.bundlingFolder}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-mono text-cyan-600 dark:text-cyan-300 uppercase tracking-widest shrink-0">
+                      {bundlingCount} FILES
+                    </span>
+                  </div>
+                )}
+
+                {/* Drop zone */}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-label={t.modeB.dropzone.ariaLabel}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={handleDrop}
+                  onClick={() => fileInputRef.current?.click()}
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') fileInputRef.current?.click() }}
+                  className={[
+                    'border border-dashed border-zinc-300 dark:border-zinc-700 rounded-sm p-4 sm:p-5',
+                    'flex flex-col items-center justify-center gap-2 text-center cursor-pointer min-w-0',
+                    'transition-all duration-100 ease-out group',
+                    'hover:border-emerald-600/50 hover:bg-emerald-50/40 hover:shadow-xs dark:hover:border-emerald-500/50 dark:hover:shadow-[0_0_14px_rgba(16,185,129,0.15)] dark:hover:bg-emerald-500/5',
+                  ].join(' ')}
+                >
+                  <FolderOpen size={18} strokeWidth={1.75} className="text-zinc-400 group-hover:text-emerald-700 dark:text-zinc-600 dark:group-hover:text-emerald-400 transition-colors duration-100 shrink-0" />
+                  <span className="text-[11px] text-zinc-600 group-hover:text-zinc-900 dark:text-zinc-500 dark:group-hover:text-zinc-300 transition-colors duration-100 break-words">
+                    {t.modeB.dropzone.title} <span className="text-zinc-400 dark:text-zinc-600">{t.modeB.dropzone.orClick}</span>
+                  </span>
+                  <span className="text-[10px] text-zinc-400 dark:text-zinc-600">{t.modeB.dropzone.maxFileSize}</span>
+
+                  {/* Dual Action Tactical Buttons: + FILES & + FOLDER */}
+                  <div className="flex items-center gap-2 mt-1 w-full max-w-xs justify-center" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="flex-1 py-1 px-2.5 text-[10px] font-mono font-bold uppercase tracking-wider border border-zinc-300 bg-white hover:border-emerald-600 hover:text-emerald-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-emerald-500 dark:hover:text-emerald-400 rounded-sm transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                    >
+                      <HardDrive size={11} />
+                      <span>{t.modeB.dropzone.btnSelectFiles}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => folderInputRef.current?.click()}
+                      className="flex-1 py-1 px-2.5 text-[10px] font-mono font-bold uppercase tracking-wider border border-cyan-500/60 bg-cyan-50/50 hover:border-cyan-600 hover:text-cyan-800 text-cyan-700 dark:border-cyan-500/40 dark:bg-cyan-950/30 dark:text-cyan-400 dark:hover:border-cyan-400 rounded-sm transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                    >
+                      <FolderArchive size={11} />
+                      <span>{t.modeB.dropzone.btnSelectFolder}</span>
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center justify-end shrink-0">
-                  <button
-                    type="button"
-                    onClick={requestDisconnect}
-                    className="w-full sm:w-auto min-h-[32px] px-3 py-1.5 text-[10px] font-bold border border-red-600/60 bg-red-50 text-red-700 hover:bg-red-600 hover:text-white dark:border-red-500/60 dark:bg-red-950/40 dark:text-red-400 dark:hover:bg-red-500 dark:hover:text-zinc-950 rounded-sm flex items-center justify-center gap-1.5 cursor-pointer transition-all duration-100 uppercase tracking-wider font-mono shadow-xs"
-                    title={t.modeB.btnDisconnect}
-                    aria-label={t.modeB.btnDisconnect}
-                  >
-                    <Unplug size={12} strokeWidth={1.75} className="shrink-0" />
-                    <span>{t.modeB.sessionInfo.btnDisconnect}</span>
-                  </button>
+
+                {/* Hidden standard file picker */}
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    handleFileSelect(e.target.files)
+                    e.target.value = ''
+                  }}
+                />
+
+                {/* Hidden directory picker input */}
+                <input
+                  ref={folderInputRef}
+                  type="file"
+                  multiple
+                  // @ts-expect-error webkitdirectory is standard in WebKit/Blink/Gecko but non-standard in TS types
+                  webkitdirectory=""
+                  directory=""
+                  className="hidden"
+                  onChange={(e) => {
+                    handleFolderSelect(e.target.files)
+                    e.target.value = ''
+                  }}
+                />
+
+                {/* File queue list with Industrial Scrollbar + auto-scroll */}
+                <div className="industrial-scrollbar flex-1 space-y-2 min-h-[90px] max-h-[260px] sm:max-h-[320px] overflow-y-auto min-w-0">
+                  {fileQueue.length === 0 ? (
+                    <div className="h-full flex flex-col items-center justify-center text-center py-6">
+                      <FileX2 size={20} strokeWidth={1.75} className="text-zinc-400 dark:text-zinc-700 mb-2" />
+                      <span className="text-[11px] text-zinc-500 dark:text-zinc-600">{t.modeB.queue.emptyNotice}</span>
+                    </div>
+                  ) : (
+                    fileQueue.map((item) => (
+                      <FileQueueRow
+                        key={item.fileId}
+                        fileName={item.fileName}
+                        fileSize={item.fileSize}
+                        progress={item.progress}
+                        status={item.status}
+                        direction={item.direction}
+                        crc32={item.crc32}
+                        expectedCrc32={item.expectedCrc32}
+                        quarantineReason={item.quarantineReason}
+                        isForceSaved={item.isForceSaved}
+                        isDiscarded={item.isDiscarded}
+                        isFolderBundle={item.isFolderBundle}
+                        bundleFileCount={item.bundleFileCount}
+                        isResumed={item.isResumed}
+                        resumedFromOffset={item.resumedFromOffset}
+                        onAllowSave={() => handleAllowSave(item.fileId)}
+                        onDiscard={() => handleDiscard(item.fileId)}
+                        onForceSave={() => handleForceSave(item.fileId)}
+                        onPause={() => handlePause(item.fileId)}
+                        onResume={() => handleResume(item.fileId)}
+                        t={t.modeB.queue}
+                      />
+                    ))
+                  )}
+                  <div ref={fileQueueEndRef} />
+                </div>
+              </section>
+
+              {/* Panel Kanan: TERMINAL_COMMS — Ephemeral Chat */}
+              <section className="lg:col-span-6 p-4 sm:p-6 lg:p-7 flex flex-col gap-3.5 sm:gap-4 bg-white dark:bg-zinc-950/60 min-w-0">
+                <div className="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-700/90 pb-3 flex-wrap gap-2 min-w-0">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-bold tracking-wider text-zinc-800 dark:text-zinc-300 truncate">{t.modeB.terminalTitle}</div>
+                    <div className="text-xs text-zinc-600 dark:text-zinc-400 font-medium truncate">{t.modeB.terminalSubtitle}</div>
+                  </div>
+                  <span className="text-[10px] text-zinc-500 border border-zinc-300 dark:text-zinc-600 dark:border-zinc-700/60 px-1.5 py-0.5 rounded-none uppercase tracking-widest shrink-0">{t.modeB.badgeMsg}</span>
+                </div>
+
+                {/* Modular Chat Terminal Box */}
+                <ChatTerminalBox
+                  messages={chatMessages}
+                  onSendMessage={handleSendMessage}
+                  onBeamClipboard={handleBeamClipboard}
+                  onCopyAndShred={handleCopyAndShred}
+                  onShred={handleShred}
+                  isConnected={isConnected}
+                  t={t.modeB.chat}
+                />
+              </section>
+            </div>
+
+            {/* ── Unified Tactical Session Bar (Full Width across Mode B) ── */}
+            <div className="border-t border-zinc-200 dark:border-zinc-700/90 bg-zinc-50/90 dark:bg-zinc-900/60 px-4 py-3 sm:px-6 sm:py-3.5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 min-w-0">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[10px] sm:text-[11px] text-zinc-500 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400 animate-pulse shadow-[0_0_6px_rgba(16,185,129,0.7)] shrink-0" />
+                  <span className="uppercase tracking-wider text-zinc-500">{t.modeB.sessionInfo.activePeerLink}</span>
+                  <span className="text-emerald-700 dark:text-emerald-400 font-bold truncate font-mono">{roomId}</span>
+                </div>
+                <span className="text-zinc-300 dark:text-zinc-700 hidden sm:inline">|</span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Lock size={12} strokeWidth={1.75} className="text-emerald-700/80 dark:text-emerald-400/80 shrink-0" />
+                  <span className="text-zinc-600 dark:text-zinc-400 font-semibold truncate tracking-wider">{t.modeB.sessionInfo.netStatus}</span>
+                </div>
+                <span className="text-zinc-300 dark:text-zinc-700 hidden sm:inline">|</span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="uppercase tracking-wider text-zinc-500">{t.modeB.sessionInfo.roleLabel}</span>
+                  <span className="text-zinc-800 dark:text-zinc-300 font-semibold uppercase tracking-wider px-1.5 py-0.5 border border-zinc-300 dark:border-zinc-700 rounded-none text-[9px] sm:text-[10px]">
+                    {role === 'TRANSMITTER' ? t.modeB.sessionInfo.roleTransmitter : role === 'RECEIVER' ? t.modeB.sessionInfo.roleReceiver : '—'}
+                  </span>
                 </div>
               </div>
-            </section>
+
+              <div className="flex items-center justify-end shrink-0">
+                <button
+                  type="button"
+                  onClick={requestDisconnect}
+                  className="w-full sm:w-auto min-h-[38px] sm:min-h-[34px] px-4 py-1.5 text-[11px] font-bold font-mono border border-red-600/70 bg-red-50 text-red-700 hover:bg-red-600 hover:text-white dark:border-red-500/60 dark:bg-red-950/40 dark:text-red-400 dark:hover:bg-red-500 dark:hover:text-zinc-950 rounded-sm flex items-center justify-center gap-2 cursor-pointer transition-all duration-150 uppercase tracking-wider shadow-xs dark:shadow-[0_0_12px_rgba(239,68,68,0.2)] active:scale-[0.99]"
+                  title={t.modeB.btnDisconnect}
+                  aria-label={t.modeB.btnDisconnect}
+                >
+                  <Unplug size={13} strokeWidth={1.75} className="shrink-0" />
+                  <span>{t.modeB.btnDisconnect}</span>
+                </button>
+              </div>
+            </div>
           </main>
         )}
 

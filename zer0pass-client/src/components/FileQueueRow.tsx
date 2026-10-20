@@ -6,10 +6,15 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Download,
+  FolderArchive,
   Loader2,
+  Pause,
+  Play,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  WifiOff,
 } from 'lucide-react'
 import type { TranslationSchema } from '../locales/dictionary'
 
@@ -17,16 +22,22 @@ export interface FileQueueRowProps {
   fileName: string
   fileSize: number
   progress: number
-  status: 'QUEUED' | 'TRANSFERRING' | 'COMPLETED' | 'FAILED' | 'QUARANTINED'
+  status: 'QUEUED' | 'TRANSFERRING' | 'COMPLETED' | 'FAILED' | 'QUARANTINED' | 'INTERRUPTED' | 'PAUSED'
   direction: 'OUTBOUND' | 'INBOUND'
   crc32?: string
   expectedCrc32?: string
   quarantineReason?: 'DANGEROUS_FILE' | 'INTEGRITY_MISMATCH'
   isForceSaved?: boolean
   isDiscarded?: boolean
+  isFolderBundle?: boolean
+  bundleFileCount?: number
+  isResumed?: boolean
+  resumedFromOffset?: number
   onAllowSave?: () => void
   onDiscard?: () => void
   onForceSave?: () => void
+  onPause?: () => void
+  onResume?: () => void
   t?: TranslationSchema['modeB']['queue']
 }
 
@@ -47,9 +58,15 @@ export function FileQueueRow({
   quarantineReason,
   isForceSaved,
   isDiscarded,
+  isFolderBundle,
+  bundleFileCount,
+  isResumed,
+  resumedFromOffset,
   onAllowSave,
   onDiscard,
   onForceSave,
+  onPause,
+  onResume,
   t,
 }: FileQueueRowProps) {
   const isOutbound = direction === 'OUTBOUND'
@@ -69,6 +86,8 @@ export function FileQueueRow({
     }
   }, [])
 
+  const isFolder = isFolderBundle || fileName.endsWith('_RAW_Bundle.zip')
+
   const progressColor =
     status === 'FAILED'
       ? 'bg-red-600 dark:bg-red-500'
@@ -76,6 +95,10 @@ export function FileQueueRow({
       ? quarantineReason === 'DANGEROUS_FILE'
         ? 'bg-amber-500'
         : 'bg-red-500'
+      : status === 'INTERRUPTED'
+      ? 'bg-amber-500 dark:bg-amber-400 animate-pulse'
+      : status === 'PAUSED'
+      ? 'bg-zinc-400 dark:bg-zinc-600'
       : status === 'COMPLETED'
       ? 'bg-emerald-600 dark:bg-emerald-400'
       : 'bg-emerald-600 dark:bg-emerald-500'
@@ -90,6 +113,8 @@ export function FileQueueRow({
           ? quarantineReason === 'DANGEROUS_FILE'
             ? 'border-amber-500/80 shadow-[0_0_12px_rgba(245,158,11,0.15)]'
             : 'border-red-500/80 shadow-[0_0_12px_rgba(239,68,68,0.15)]'
+          : status === 'INTERRUPTED'
+          ? 'border-amber-500/70 bg-amber-50/20 dark:bg-amber-950/20 shadow-[0_0_12px_rgba(245,158,11,0.1)]'
           : 'border-zinc-200 dark:border-zinc-800',
       ].join(' ')}
     >
@@ -113,6 +138,21 @@ export function FileQueueRow({
           <span className="text-[11px] text-zinc-800 dark:text-zinc-200 truncate font-mono">{fileName}</span>
         </div>
         <div className="flex items-center flex-wrap gap-1.5 shrink-0 justify-end">
+          {isFolder && (
+            <span className="text-[9px] font-mono border border-cyan-600/50 bg-cyan-50/60 text-cyan-800 dark:border-cyan-500/50 dark:bg-cyan-950/50 dark:text-cyan-300 px-1.5 py-0.5 rounded-none shrink-0 flex items-center gap-1 font-bold">
+              <FolderArchive size={10} className="shrink-0" />
+              {(t?.badgeRawFolder ?? 'RAW FOLDER // {count} FILES // 0% COMPRESSION').replace('{count}', String(bundleFileCount || 'DIR'))}
+            </span>
+          )}
+          {isResumed && (
+            <span className="text-[9px] font-mono border border-emerald-600/50 bg-emerald-50/60 text-emerald-800 dark:border-emerald-500/50 dark:bg-emerald-950/50 dark:text-emerald-300 px-1.5 py-0.5 rounded-none shrink-0 flex items-center gap-1 font-bold">
+              <RotateCcw size={10} className="shrink-0" />
+              {(t?.badgeAutoResumed ?? 'AUTO-RESUMED @ {percent}%').replace(
+                '{percent}',
+                String(Math.min(99, Math.max(1, Math.round(((resumedFromOffset || 0) / (fileSize || 1)) * 100))))
+              )}
+            </span>
+          )}
           {crc32 && status === 'COMPLETED' && (
             <span className="text-[9px] font-mono border border-emerald-600/50 text-emerald-700 dark:border-emerald-500/50 dark:text-emerald-400 px-1 py-0.2 rounded-none shrink-0 flex items-center gap-1">
               <ShieldCheck size={10} className="shrink-0" />
@@ -130,6 +170,9 @@ export function FileQueueRow({
           )}
           {status === 'FAILED' && (
             <AlertTriangle size={14} strokeWidth={1.75} className="text-red-700 dark:text-red-400 shrink-0" />
+          )}
+          {status === 'INTERRUPTED' && (
+            <WifiOff size={13} strokeWidth={1.75} className="text-amber-600 dark:text-amber-400 shrink-0 animate-pulse" />
           )}
           {status === 'QUEUED' && (
             <span className="text-[9px] text-amber-700 border border-amber-600/40 px-1 py-0.5 rounded-none tracking-widest dark:text-amber-400 dark:border-amber-500/40 shrink-0">
@@ -157,6 +200,8 @@ export function FileQueueRow({
           status === 'COMPLETED' ? 'text-emerald-700 dark:text-emerald-400' :
           status === 'FAILED' ? 'text-red-700 dark:text-red-400' :
           status === 'QUARANTINED' ? (quarantineReason === 'DANGEROUS_FILE' ? 'text-amber-700 dark:text-amber-400' : 'text-red-700 dark:text-red-400') :
+          status === 'INTERRUPTED' ? 'text-amber-700 dark:text-amber-400 font-bold' :
+          status === 'PAUSED' ? 'text-zinc-500 dark:text-zinc-400' :
           status === 'TRANSFERRING' ? 'text-zinc-600 dark:text-zinc-400' : 'text-amber-700 dark:text-amber-400'
         }`}>
           {status === 'COMPLETED'
@@ -171,13 +216,41 @@ export function FileQueueRow({
             ? quarantineReason === 'DANGEROUS_FILE'
               ? (t?.statusQuarantinedExe ?? 'HOLD // EXECUTABLE QUARANTINED')
               : (t?.statusQuarantinedCorrupt ?? 'INTEGRITY ALERT // HASH MISMATCH')
+            : status === 'INTERRUPTED'
+            ? (t?.statusInterrupted ?? 'PAUSED (SIGNAL LOST) — AWAITING AUTO-RESUME @ {percent}%').replace('{percent}', String(progress))
+            : status === 'PAUSED'
+            ? (t?.statusPaused ?? 'PAUSED BY USER')
             : status === 'TRANSFERRING'
             ? `${t?.statusTransferring ?? 'TRANSFERRING'} ${progress}%`
             : (t?.statusQueued ?? 'QUEUED // PENDING_TRANSFER')}
         </span>
-        {status === 'TRANSFERRING' && (
-          <Loader2 size={12} strokeWidth={1.75} className="animate-spin text-emerald-700 dark:text-emerald-400 shrink-0" />
-        )}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {status === 'TRANSFERRING' && onPause && (
+            <button
+              type="button"
+              onClick={onPause}
+              className="px-2 py-0.5 text-[9px] font-mono border border-zinc-400 text-zinc-700 hover:bg-zinc-200 dark:border-zinc-600 dark:text-zinc-300 dark:hover:bg-zinc-800 rounded-none flex items-center gap-1 cursor-pointer transition-colors"
+              title={t?.btnPause ?? 'PAUSE'}
+            >
+              <Pause size={10} />
+              <span>{t?.btnPause ?? 'PAUSE'}</span>
+            </button>
+          )}
+          {(status === 'PAUSED' || status === 'INTERRUPTED') && onResume && (
+            <button
+              type="button"
+              onClick={onResume}
+              className="px-2 py-0.5 text-[9px] font-mono border border-emerald-600 text-emerald-800 bg-emerald-50 hover:bg-emerald-600 hover:text-white dark:border-emerald-500 dark:text-emerald-300 dark:bg-emerald-950/40 dark:hover:bg-emerald-500 dark:hover:text-zinc-950 rounded-none flex items-center gap-1 cursor-pointer transition-colors font-bold"
+              title={t?.btnResume ?? 'RESUME'}
+            >
+              <Play size={10} />
+              <span>{t?.btnResume ?? 'RESUME'}</span>
+            </button>
+          )}
+          {status === 'TRANSFERRING' && (
+            <Loader2 size={12} strokeWidth={1.75} className="animate-spin text-emerald-700 dark:text-emerald-400 shrink-0" />
+          )}
+        </div>
       </div>
 
       {/* Quarantine Guard Action Boxes */}

@@ -247,5 +247,44 @@ Pada Zer0Pass v2.0 (Gelombang 1), antarmuka diperkuat dengan tiga interaksi takt
 Jika peer mencoba brute-force token kamar >8 kali dalam 60 detik, server mengirim status `RATE_LIMITED`. Antarmuka menangkap status ini dan memunculkan banner peringatan reaktif dwibahasa:
 `RATE_LIMITED // Too many failed attempts. Access throttled for 60 seconds.`
 
+## 15. Gelombang 2 UI/UX Architecture: RAW Folder Bundle & Zero-Touch Auto-Resume Suite
+
+Pada Zer0Pass v2.0 (Gelombang 2), sistem antarmuka dan mesin transfer diperluas untuk mendukung folder utuh tanpa kompresi dan ketahanan jaringan ekstrem:
+
+### A. Zero-Compression RAW Folder Bundle Workflow
+1. **Direct Drag-and-Drop Folder:**
+   - Pengguna dapat melepaskan berkas tunggal, banyak berkas, atau satu/beberapa folder utuh sekaligus ke area Dropzone.
+   - Deteksi otomatis dilakukan melalui `webkitGetAsEntry()`. Jika terdeteksi direktori, sistem mengaktifkan pembacaan batch rekursif tanpa batas (`readAllEntriesFromReader`).
+2. **Dual Tactical Selection Buttons:**
+   - Di dalam Dropzone, disediakan 2 tombol taktis:
+     - `[ + FILES / + PILIH BERKAS ]`: Memicu pemilih berkas biasa multi-file.
+     - `[ + FOLDER / + PILIH FOLDER ]`: Membuka pemilih direktori browser (`webkitdirectory`).
+3. **Bundling Telemetry Banner:**
+   - Saat perakitan folder berlangsung di sisi klien, muncul banner animasi pulsatif bernuansa cyan: `BUNDLING RAW FOLDER ({count} files)...`.
+   - Proses ini murni zero-compression (STORE mode) dan zero heap copying via referensi Blob langsung.
+4. **Tactical Queue Badge:**
+   - Berkas folder yang masuk antrean ditandai dengan badge cyan khas: `[ RAW FOLDER // X FILES // 0% COMPRESSION ]`.
+
+### B. Zero-Touch Auto-Reconnect & Auto-Resume Workflow
+1. **Network Interrupted State (Grace Period Handshake):**
+   - Ketika koneksi fisik Wi-Fi atau data seluler terputus tiba-tiba, pengguna TIDAK ditendang keluar dari Mode B dan antrean berkas tidak di-reset.
+   - Status transmisi berubah menjadi `INTERRUPTED` dengan teks:
+     `TERJEDA (SINYAL PUTUS) — MENUNGGU AUTO-RESUME @ XX%`.
+   - Banner amber pulsatif muncul di atas dropzone: `SIGNAL LOST // AWAITING AUTO-RESUME` berdampingan dengan `RECONNECTING MESH...`.
+2. **Zero-Touch Rejoin & Renegotiation:**
+   - Klien mencoba auto-reconnect WebSocket setiap 2.5 detik.
+   - Server menahan kamar dalam masa tenggang 90 detik. Begitu koneksi hidup kembali, klien mengirim `REJOIN_ROOM`.
+   - Event `PEER_REJOINED` memicu pembuatan ulang WebRTC Offer/Answer secara otomatis di latar belakang.
+3. **Byte-Accurate Stream Auto-Resume:**
+   - Begitu DataChannel kembali berstatus `OPEN`, pengirim langsung memancarkan `FILE_META`.
+   - Penerima memverifikasi byte parsial yang telah tersimpan di RAM dan membalas dengan `FILE_OFFSET_ACK { offsetBytes }`.
+   - Pengirim memotong berkas dari byte `offsetBytes`, menyamakan state CRC-32 awal, dan melanjutkan pengiriman potongan 64KB dari titik terakhir tersebut hingga 100% tanpa meminta input apa pun dari pengguna.
+   - Kartu antrean menampilkan badge hijau zamrud: `[ AUTO-RESUMED @ XX% ]`.
+4. **Manual Tactical Controls [ PAUSE ] & [ RESUME ]:**
+   - Setiap berkas yang sedang ditransfer menyediakan tombol taktis `[ PAUSE / JEDA ]`.
+   - Berkas yang sedang dijeda atau terputus menyediakan tombol `[ RESUME / LANJUTKAN ]`.
+   - Pengguna memegang kendali penuh atas aliran transmisi secara deterministik.
+
+
 
 
