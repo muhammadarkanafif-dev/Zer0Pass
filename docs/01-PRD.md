@@ -1,0 +1,211 @@
+# 01 - PRODUCT REQUIREMENTS DOCUMENT (PRD)
+**Project:** Zer0Pass (v1.0.0 - MVP)  
+**Role:** Senior PM  
+**Architecture:** WebRTC P2P DataChannel + Custom Node.js WebSocket Signaling  
+
+---
+
+## 1. Problem Statement
+Pengguna membutuhkan cara untuk memindahkan banyak file (multi-file) dan pesan teks secara instan antar perangkat tanpa perantara penyimpanan cloud pihak ketiga. Solusi yang ada saat ini mengharuskan login, menyimpan jejak data di server, memiliki batas kuota harian yang sempit, atau gagal menjaga privasi. Zer0Pass menyelesaikan ini dengan jalur pipa langsung (direct pipe) antar-browser yang bersifat ephemeral (sekali pakai dan langsung musnah).
+
+## 2. Target User & Persona Detail
+Profil Sasaran: Pengguna global (teknis maupun umum) yang memprioritaskan kecepatan, kemudahan akses tanpa akun, dan privasi penuh.
+
+- **Persona 1 — "Raka" (DevOps / Software Engineer, 27 tahun):**
+  - *Kebutuhan:* Sering memindahkan file `.env`, SSH keys, log produksi, dan build binary antar laptop kerja dan PC pribadi.
+  - *Frustrasi:* Pantang mengunggah file kredensial ke Google Drive, Telegram, atau WhatsApp karena alasan keamanan dan kepatuhan privasi.
+  - *Ekspektasi:* Antarmuka bergaya terminal/instrumen teknis yang transparan soal enkripsi dan status koneksi.
+- **Persona 2 — "Nadia" (Desainer Grafis / Pengguna Umum, 23 tahun):**
+  - *Kebutuhan:* Mengirim belasan aset desain mentah (300 MB - 800 MB) dan catatan revisi singkat ke komputer klien di ruangan yang sama atau jarak jauh.
+  - *Frustrasi:* Malas login email di komputer orang lain atau menunggu proses upload-download dua kali di cloud storage.
+  - *Ekspektasi:* Tinggal buka web, masukin kode 4 digit (`ZP-XXXX`), drag-and-drop banyak file, dan langsung terkirim.
+
+## 3. Goals & Non-Goals
+**Goals (Fokus Utama v1.0.0):**
+- Membangun koneksi P2P murni antar-browser menggunakan WebRTC `RTCDataChannel`.
+- Membangun custom signaling server ringan berbasis Node.js (`ws`) yang hanya menjembatani pertukaran SDP & ICE Candidate tanpa menyimpan log.
+- Mendukung pengiriman banyak file sekaligus (*Multi-File Queue*) beserta *real-time progress bar* per file.
+- Menyediakan fitur *Ephemeral Real-Time Text Chat* di dalam sesi kamar yang aktif.
+- Mempertahankan identitas visual **Tactical Industrial Minimalist**.
+
+**Non-Goals (Di Luar Skop v1.0.0):**
+- Tidak ada sistem autentikasi pengguna (No Login / Register).
+- Tidak ada database atau penyimpanan file di server (Zero-Cloud Storage).
+- Tidak mendukung grup mesh lebih dari 2 perangkat (murni 1-on-1 Peer Connection untuk MVP).
+- Tidak menangani file tunggal di atas **1 GB** (fitur *unlimited streaming* via File System Access API ditangguhkan ke v2.0).
+
+## 4. User Journey & Core Scenarios
+1. **Inisialisasi (Transmitter/Sender):** Pengguna A membuka Zer0Pass -> Klik `INITIALIZE ROOM` -> Sistem terhubung ke Signaling Server dan menghasilkan token kamar unik (`ZP-XXXX`).
+2. **Sinkronisasi (Receiver):** Pengguna B membuka Zer0Pass -> Memasukkan token `ZP-XXXX` pada kolom `INBOUND_NODE` -> Klik `ESTABLISH LINK`.
+3. **Handshake P2P:** Signaling server mempertemukan Peer A dan Peer B (pertukaran SDP Offer/Answer & ICE Candidates) -> Tunnel WebRTC terbuka -> Status berubah menjadi `CONNECTED // NODE_SYNCED`.
+4. **Transmisi Multi-File & Chat:** Kedua pihak dapat saling mengirim pesan teks instan dan menambahkan beberapa file ke antrean. File dikirim berurutan dalam potongan kecil (*chunks*) hingga terunduh otomatis di browser penerima.
+5. **Terminasi (Self-Destruct):** Salah satu pengguna menutup tab atau menekan tombol putus koneksi -> Kunci sesi dan riwayat chat langsung terhapus dari memori RAM.
+
+## 5. MVP Scope Matrix (Must-Have vs Nice-to-Have)
+- **Must-Have (Wajib Ada di v1.0.0):**
+  - Custom WebSocket Signaling Server (Node.js).
+  - Pembuatan dan validasi Room Token (`ZP-XXXX`).
+  - WebRTC DataChannel dengan mekanisme *chunking* (64 KB per chunk) & kontrol *backpressure* memori.
+  - Antrean pengiriman multi-file (*Multi-file upload & download queue*).
+  - Real-time text chat di dalam sesi aktif.
+  - Hard-limit validasi ukuran file maksimal **1 GB per file**.
+  - **Trinitas Akses (Mode A Only):** Clickable PIN (`COPY_PIN`), Full URL Deep Link (`COPY_LINK`), dan QR Code Modal (`SHOW_QR`). Tombol tautan dan QR dihapus total saat sudah berada di Mode B (`CONNECTED`).
+  - **One-Tap Deep-Link Handshake via `?room=` / `?join=` URL Query Parameter** — deteksi tautan QR tanpa mencuri slot di jendela perantara in-app preview iPhone/Android.
+  - **Sabuk Pengaman Lintas Browser Anti-Refresh (`beforeunload` & `pagehide`)** — peringatan dialog sistem dan sinyal darurat penutupan tab WebKit Safari.
+  - **Mobile & Cross-Browser Navigation Guard (`popstate` + `<ConfirmExitModal />`) & Anti Pull-to-Refresh** — pencegahan back button, swipe-back, dan pull-to-refresh dengan modal taktis tanpa `window.confirm()`.
+  - **Screen Wake Lock API** — menjaga layar perangkat tetap aktif selama sesi atau transfer file berlangsung, terbuka via gesture ketukan.
+  - **Tactical Daylight / E-Ink Mode & Visual HUD Toggle** — mode terang kontras tinggi dengan toggle `[ LIGHT | DARK ]` dan persistensi `zp_theme`.
+- **Nice-to-Have (Ditunda ke v2.0):**
+  - *Direct-to-disk streaming* (File System Access API) untuk file > 1 GB.
+  - Riwayat kecepatan grafik transfer (MB/s chart).
+
+## 6. Functional Requirements (Spesifikasi Detail Fitur)
+- **FR-01 (Room & Signaling):** Token kamar berformat `ZP-` diikuti 4 angka acak. Satu kamar maksimal berisi 2 peer. Jika peer ke-3 mencoba masuk, tolak dengan status `ROOM_FULL`.
+- **FR-02 (WebRTC DataChannel):** Gunakan protokol STUN publik (`stun:stun.l.google.com:19302`) untuk penembusan NAT dasar, dan buat 1 DataChannel terpadu untuk menangani paket kontrol JSON (chat/metadata) serta paket `ArrayBuffer` (potongan biner file).
+- **FR-03 (Chunking & Memory Safety):** Setiap file wajib dipotong sebesar `65536 bytes` (64 KB). Gunakan penjaga antrean (`bufferedAmountLowThreshold`) agar pengiriman jeda otomatis saat buffer jaringan penuh, mencegah tab browser crash.
+- **FR-04 (Multi-File Queue):** Jika pengguna memilih >1 file, proses pengiriman dilakukan secara sekuensial (satu per satu hingga 100% selesai) untuk menjaga stabilitas pipa WebRTC.
+- **FR-05 (Ephemeral Chat):** Pesan teks dikirim melalui DataChannel yang sama dengan penanda tipe `CHAT_MSG` dan ditampilkan secara kronologis.
+- **FR-06 (Queue Announcement):** Saat pengirim (*Transmitter*) menambahkan satu atau lebih file ke antrean, sebelum transmisi biner dimulai, harus segera dikirimkan paket kontrol `QUEUE_ANNOUNCEMENT` melalui DataChannel yang aktif. Paket ini berisi array metadata file lengkap sehingga penerima (*Receiver*) dapat menampilkan daftar file masuk dengan status `QUEUED` secara instan, tanpa harus menunggu byte pertama `FILE_START` tiba. Saat `FILE_START` untuk sebuah `fileId` yang sudah ada di antrean diterima, item tersebut cukup diperbarui status-nya menjadi `TRANSFERRING` tanpa duplikasi baris.
+- **FR-07 (Access Trinity — Trinitas Akses Mode A):** Saat Transmitter berada di state `AWAITING_PEER` (Mode A), panel kiri menampilkan tiga metode akses sejajar: Clickable PIN, Copy Link (`?room=ZP-XXXX`), dan QR Code Modal. **Larangan Mode B:** Begitu ruangan terhubung (`CONNECTED`), tombol `[ COPY LINK ]` dan `[ QR ]` DIHAPUS TOTAL dari Session Info Strip maupun seluruh UI, karena kapasitas ruangan terbatas 1-on-1 (2 peer). Modal QR otomatis ditutup seketika saat fase mencapai `CONNECTED`. Session Info Strip di Mode B hanya menampilkan Room ID aktif, status TLS/enkripsi, badge peran (`TRANSMITTER` / `RECEIVER`), dan tombol `[ DISCONNECT / PUTUSKAN JALUR ]`.
+- **FR-08 (One-Tap Deep-Link Handshake — Anti In-App Preview Double-Join):** Jika URL dibuka dengan parameter `?room=ZP-XXXX` atau `?join=ZP-XXXX` (misalnya hasil scan QR di iPhone/Android):
+  1. Aplikasi TIDAK boleh langsung mengirim sinyal `JOIN_ROOM` ke WebSocket secara otomatis saat mount, dan TIDAK langsung menghapus query parameter dari address bar. Hal ini mencegah jendela perantara (in-app preview webview kamera) mencuri slot room sebelum pengguna menekan "Buka di Safari".
+  2. Nilai token otomatis diisikan (*pre-filled*) ke kolom input Receiver dan banner taktis `LINK DETECTED — TAP BUTTON BELOW TO CONNECT` dimunculkan.
+  3. Saat pengguna menekan tombol `[ ESTABLISH LINK / SAMBUNGKAN JALUR ]` (1x User Gesture fisik di browser tujuan seperti Safari/Chrome), barulah query parameter dibersihkan via `window.history.replaceState`, koneksi WebSocket `JOIN_ROOM` dieksekusi, serta izin WebKit Safari untuk `history.pushState` dan `Screen Wake Lock API` terbuka secara resmi.
+- **FR-09 (Accidental Termination & Safari Pagehide Guard):** Pengaman penutupan tab aktif selama sesi berlangsung (`isSessionActive`). Selain event `beforeunload` untuk dialog browser desktop, sistem memasang listener `pagehide` khusus mesin WebKit Safari iOS yang sering mengabaikan `beforeunload` saat tab ditutup paksa. Event `pagehide` menembakkan sinyal darurat `PEER_ABORT` via DataChannel dan `LEAVE_ROOM` via WebSocket sehingga perangkat lawan langsung kembali ke Mode A seketika.
+- **FR-10 (Synchronized Peer Disconnect & Auto-Exit):** Saat salah satu peer memutus sesi atau keluar kamar secara manual, sistem mengirimkan sinyal `PEER_ABORT` melalui DataChannel dan `LEAVE_ROOM` melalui WebSocket. Peer lawan yang menerima sinyal tersebut (atau mendeteksi terputusnya DataChannel/PeerConnection) wajib membersihkan seluruh state WebRTC dan otomatis kembali ke Mode A secara dinamis tanpa memerlukan refresh browser.
+- **FR-11 (Bilingual Localization System EN | ID):** Antarmuka wajib mendukung dwibahasa 100% penuh (Inggris & Indonesia) yang dikunci melalui skema TypeScript ketat (`TranslationSchema`). Preferensi bahasa disimpan di `localStorage ('zp_lang')` dan dapat diubah secara instan melalui tombol toggle taktis `[ EN | ID ]` di header tanpa me-reset status koneksi.
+- **FR-12 (Cross-Browser Safari/Chrome Navigation Guard via `<ConfirmExitModal />`):** Sistem menerapkan `history.pushState` guard terpadu saat sesi aktif. Saat event `popstate` terpanggil (Back button / swipe-back gesture) atau tombol `[ DISCONNECT ]` ditekan:
+  1. Sistem DILARANG menggunakan `window.confirm()` yang tidak reliabel dan diblokir oleh WebKit Safari mobile.
+  2. Sistem segera mendorong kembali `window.history.pushState({ zer0passGuard: true }, '', window.location.href)` untuk menahan halaman.
+  3. Membuka modal konfirmasi taktis in-app `<ConfirmExitModal />`. Jika pengguna memilih konfirmasi keluar, modal ditutup, sinyal `PEER_ABORT` + `LEAVE_ROOM` dikirim, dan sesi di-reset bersih ke Mode A.
+- **FR-13 (Anti Pull-to-Refresh):** Pada selektor root `html, body`, disematkan properti CSS `overscroll-behavior: none;` untuk mencegah gestur tarikan layar ke bawah (*pull-to-refresh*) di browser mobile memicu *reload* halaman yang dapat menghancurkan pipa transmisi WebRTC.
+- **FR-14 (Screen Wake Lock):** Saat sesi aktif (`isSessionActive`), aplikasi secara otomatis meminta kunci layar tetap aktif melalui `navigator.wakeLock.request('screen')` agar layar perangkat mobile tidak mati atau terkunci saat transfer file besar atau percakapan berlangsung. Saat tab sempat diminimalkan dan kembali aktif, listener `visibilitychange` secara otomatis meminta ulang kunci layar (*re-acquire wake lock*). Kunci dilepas secara bersih (*released*) saat sesi berakhir atau di-reset.
+- **FR-15 (Tactical Daylight / E-Ink Visual HUD Mode & Theme Toggle):** Sistem mendukung dua tema visual: "Tactical Cyberpunk Dark Mode" (default `#09090b` / `zinc-950`) dan "Tactical Daylight / E-Ink Light Mode" (latar kontras tinggi `#f4f4f5` / `zinc-100`, teks `#09090b` / `zinc-950`, border tajam `border-zinc-300`, aksen `emerald-700`, dan bayangan tegas industrial). Pengguna dapat berpindah tema kapan saja secara instan melalui tombol toggle `[ LIGHT | DARK ]` (atau `[ TERANG | GELAP ]`) di Header bar. Preferensi visual disimpan di `localStorage ('zp_theme')` dan diaktifkan secara class-based pada root elemen `document.documentElement` (`class="dark"`), sehingga tidak me-reset WebRTC connection atau state antrean file.
+
+
+## 6.1 Sketsa Data Model (Ephemeral Contracts)
+Seluruh data hanya hidup di memori (RAM) selama sesi berlangsung:
+
+```typescript
+// 1. Kontrak Pesan Signaling (WebSocket Node.js <-> Client)
+type SignalingPayload =
+  | { type: 'CREATE_ROOM'; roomId: string }
+  | { type: 'JOIN_ROOM'; roomId: string }
+  | { type: 'LEAVE_ROOM'; roomId: string }
+  | { type: 'PEER_JOINED'; roomId: string }
+  | { type: 'PEER_DISCONNECTED'; code: string; message: string }
+  | { type: 'SDP_OFFER'; roomId: string; sdp: RTCSessionDescriptionInit }
+  | { type: 'SDP_ANSWER'; roomId: string; sdp: RTCSessionDescriptionInit }
+  | { type: 'ICE_CANDIDATE'; roomId: string; candidate: RTCIceCandidateInit }
+  | { type: 'ERROR'; code: 'ROOM_NOT_FOUND' | 'ROOM_FULL' | 'PEER_DISCONNECTED'; message: string };
+
+// 2. Kontrak Paket Kontrol DataChannel (RTCDataChannel JSON)
+type DataChannelControlPayload =
+  | { type: 'PEER_ABORT' }
+  | { type: 'QUEUE_ANNOUNCEMENT'; files: Array<{ fileId: string; fileName: string; fileSize: number; fileType: string }> }
+  | { type: 'FILE_START'; fileId: string; fileName: string; fileSize: number; fileType: string }
+  | { type: 'FILE_END'; fileId: string }
+  | { type: 'CHAT_MSG'; id: string; text: string; timestamp: number };
+// Binary ArrayBuffer chunks dikirim sebagai pesan biner (non-JSON) di antara FILE_START dan FILE_END.
+
+// 3. Entitas Antrean File (Frontend State & Metadata)
+interface FileQueueItem {
+  fileId: string;
+  fileName: string;
+  fileSize: number; // Maksimal 1_073_741_824 bytes (1 GB)
+  fileType: string;
+  progress: number; // 0 - 100
+  status: 'QUEUED' | 'TRANSFERRING' | 'COMPLETED' | 'FAILED';
+  direction: 'OUTBOUND' | 'INBOUND';
+}
+
+// 4. Entitas Pesan Chat (DataChannel)
+interface ChatMessage {
+  id: string;
+  sender: 'SELF' | 'PEER';
+  text: string;
+  timestamp: number;
+}
+```
+
+---
+
+## SECTION 7: THE v2.0 ROADMAP (TACTICAL P2P SUITE)
+
+Dokumen ini merupakan cetak biru arsitektur (*architectural blueprint*) untuk evolusi Zer0Pass dari saluran transmisi 1-on-1 menjadi *Tactical Decentralized P2P Data Suite* berstandar militer. Setiap modul dirancang untuk dieksekusi secara terukur dalam **4 Gelombang Taktis (Waves 1-4)** tanpa mengorbankan prinsip dasar: **100% RAM-Only, Zero-Cloud Storage, dan Zero-Log Signaling**.
+
+### Matriks Rencana Eksekusi 4 Gelombang Taktis
+
+| Gelombang | Fokus Strategis & Fitur | Komponen Terdampak | Status |
+| :--- | :--- | :--- | :---: |
+| **GELOMBANG 1** | **Core Defense, Streaming CRC32 Hash & Secret Beam**<br>• Fitur A: Secret Beam & Instant Clipboard (Copy & Shred)<br>• Fitur B: Streaming Auto-Hash (CRC32) + Quarantine Force-Save + Executable Guard<br>• Fitur C: Anti-Brute-Force Rate Limiter pada Signaling Relay | `server.js`<br>`integrity.ts`<br>`App.tsx`<br>`ChatTerminalBox.tsx`<br>`FileQueueRow.tsx` | **IN EXECUTION** |
+| **GELOMBANG 2** | **High-Capacity Storage & Pipe Resilience**<br>• Direct-to-Disk Streaming via File System Access API (file 5 GB – 50 GB+)<br>• Resume-able P2P Transfer (1 MB block offset & bitmap parity) | `streamWriter.ts`<br>`App.tsx`<br>`chunkProtocol.ts` | **PLANNED** |
+| **GELOMBANG 3** | **Multi-Peer Mesh & Virtual Tree Directories**<br>• Multi-Node Mesh (4–6 peers) dengan Selective Node Targeting<br>• Drag-and-Drop Folder (On-the-fly zero-compression tree bundle) | `server.js` (Mesh)<br>`meshCoordinator.ts`<br>`directoryBundle.ts` | **PLANNED** |
+| **GELOMBANG 4** | **Anti-Forensics & Ultra-HD Visual Presentation**<br>• Burn-After-Read Vault dengan Dynamic Forensic Watermarking<br>• RAW Screen-Cast (4K/60FPS direct P2P MediaStream) | `vaultModal.tsx`<br>`forensicCanvas.ts`<br>`screenCast.ts` | **PLANNED** |
+
+---
+
+### Rincian Spesifikasi Fitur v2.0 (7 Cetak Biru Inti)
+
+### 7.1 Multi-Node Mesh (4–6 Peers) dengan Selective Node Targeting
+- **Arsitektur Jaringan:** Kamar beralih dari limit kaku 2-peer menjadi topologi *Hybrid Mesh* berkapasitas 4–6 node aktif. Signaling server bertindak sebagai koordinator session discovery dan mendistribusikan daftar node UUID yang terdaftar di dalam kamar.
+- **Selective Node Targeting:**
+  - Antarmuka menampilkan selector node taktis di atas panel antrean: `[ BROADCAST_ALL ]`, `[ NODE_ALPHA ]`, `[ NODE_BRAVO ]`, `[ NODE_CHARLIE ]`.
+  - Paket kontrol `QUEUE_ANNOUNCEMENT` dan biner `FILE_START` menyertakan header routing `targetNodeId`. Jika bernilai `ALL`, transmisi di-fan-out secara simultan ke seluruh DataChannel aktif. Jika berisi node UUID spesifik, data hanya dikirimkan ke pipa peer tersebut, menjaga kerahasiaan transmisi di dalam kamar bersama.
+- **Independent Flow Control:** Setiap peer memiliki antrean buffer mandiri sehingga degradasi jaringan pada satu node penerima tidak melumpuhkan throughput pengiriman ke node lainnya.
+
+### 7.2 Auto-Hash Integrity Verification (CRC32/SHA-256) dengan Opsi Force-Save
+- **Dual-Engine Streaming Hashing:**
+  - **CRC32 Engine:** Perhitungan berkecepatan tinggi per chunk 64 KB untuk deteksi cepat paket korup (*fast frame checksum*).
+  - **SHA-256 Engine:** Akumulasi hash kriptografis berstandar FIPS 180-4 yang diproses secara progresif saat chunk dibaca dari memori/disk.
+- **Verification Gate & Force-Save Override:**
+  - Saat `FILE_END` tiba, penerima menghitung hash akhir berkas yang diterima. Jika hash cocok, status berubah menjadi `VERIFIED // CHECKSUM_OK`.
+  - Jika terjadi ketidakcocokan hash (misal akibat fluktuasi bit atau socket terputus prematur), sistem secara default menahan penyimpanan otomatis dan memunculkan panel peringatan: `INTEGRITY_ALERT // HASH_MISMATCH`.
+  - **Opsi Force-Save:** Pengguna diberikan tombol taktis `[ FORCE_SAVE // OVERRIDE_CORRUPTION ]` untuk memaksakan penyimpanan berkas ke disk lokal (sangat krusial untuk pemulihan log produksi, binary debugging, atau file multimedia yang tetap dapat diputar sebagian).
+
+### 7.3 Burn-After-Read Vault & Dynamic Forensic Watermarking
+- **Ephemeral In-Memory Sandbox:**
+  - Pengirim dapat mengaktifkan flag `BURN_AFTER_READ` pada berkas teks, gambar, atau PDF sensitif.
+  - Berkas TIDAK langsung diunduh ke disk penerima, melainkan didekripsi langsung ke dalam canvas memori sementara yang terisolasi.
+- **Auto-Destruction Countdown:**
+  - Setelah dibuka, penghitung waktu mundur taktis (10s, 30s, atau 60s) berjalan secara real-time di antarmuka. Saat timer habis, buffer memori langsung di-zero-fill (`crypto.getRandomValues()`), elemen DOM dihancurkan, dan tab sandbox ditutup otomatis.
+- **Dynamic Forensic Watermarking:**
+  - Lapisan kanvas forensik semi-transparan dirender di atas dokumen dengan pergerakan matematis periodik.
+  - Watermark menampilkan: `NODE_ID // IP_HASH // UTC_TIMESTAMP // SESSION_TOKEN`.
+  - Jika penerima mencoba memotret layar menggunakan kamera ponsel fisik, jejak identitas visual tersebut secara permanen menempel pada foto sebagai bukti forensik anti-kebocoran data.
+
+### 7.4 Secret Beam (Transfer Teks Rahasia Instan via Clipboard)
+- **Clipboard-to-Clipboard Dedicated Pipe:**
+  - Fitur instan untuk pertukaran kredensial darurat (token API, master key SSH, seed phrase kripto, kredensial `.env`) tanpa meninggalkan jejak di riwayat obrolan (*chat history*).
+- **Protokol Eksekusi:**
+  1. Pengirim menekan `[ SECRET_BEAM ]` -> Menempelkan teks sensitif -> Menentukan enkripsi ephemeral -> Klik `[ BEAM_PAYLOAD ]`.
+  2. DataChannel mentransmisikan paket dengan tipe kontrol `SECRET_BEAM_DISPATCH`.
+  3. Pada perangkat penerima, sistem membunyikan audio klik taktis, memunculkan modal overlay enkripsi, dan menyediakan tombol `[ INGEST TO CLIPBOARD ]`.
+  4. Begitu disalin ke clipboard, timer pembersih 15 detik aktif. Setelah 15 detik, teks otomatis dihapus dari memori RAM dan clipboard penerima dibersihkan (*zeroized*).
+
+### 7.5 Drag-and-Drop Folder (On-the-Fly Zero-Compression Bundle)
+- **Recursive Virtual Tree Reader:**
+  - Memanfaatkan `DataTransferItem.webkitGetAsEntry()` untuk menelusuri seluruh hierarki sub-direktori saat pengguna melakukan drag-and-drop satu atau beberapa folder ke dropzone.
+  - Sistem menyusun struktur berkas secara virtual ke dalam manifest ringan `DirectoryTreeManifest` tanpa perlu memakan waktu kompresi CPU untuk membuat arsip `.zip` atau `.tar`.
+- **Hierarchical Direct-to-Disk Reconstruction:**
+  - Transmitter mengalirkan berkas satu per satu dengan menyertakan path relatif (contoh: `src/backend/auth/jwt.rs`).
+  - Receiver menggunakan File System Access API (`window.showDirectoryPicker()`) untuk memperoleh *handle* folder induk lokal dan membuat sub-direktori secara otomatis seiring data tiba, langsung tersimpan di disk lokal tanpa batasan RAM.
+
+### 7.6 RAW Screen-Cast (Share Screen Resolusi 4K Tanpa Kompresi Server)
+- **P2P Zero-Relay Screen Stream:**
+  - Memanfaatkan API native peramban `navigator.mediaDevices.getDisplayMedia({ video: { displaySurface: 'monitor', width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 60 } } })`.
+  - Aliran video dinegosiasikan langsung via WebRTC `MediaStreamTrack` terpisah yang berjalan berdampingan dengan `RTCDataChannel`.
+- **Keunggulan Teknis:**
+  - 100% Peer-to-Peer murni tanpa melewati server konferensi SFU/MCU komersial. Tidak ada kompresi bitrate agresif pihak ketiga.
+  - Latensi ultra-rendah (< 100 ms pada jaringan lokal/fiber optic) dengan ketajaman piksel teks terminal/source code sempurna.
+  - Dilengkapi fitur koordinasi kursor interaktif taktis (*telemetry cursor overlay*) yang dikirimkan melalui DataChannel kontrol.
+
+### 7.7 Resume-able P2P Transfer (Stateful Block Parity Sync)
+- **Block & Chunk Hierarchy:**
+  - Setiap berkas dibagi menjadi unit blok logis sebesar 1 MB (`BLOCK_SIZE`), yang masing-masing terdiri atas 16 chunk biner berukuran 64 KB (`CHUNK_SIZE`).
+  - Sisi penerima memelihara array bitmask penerimaan blok (*Received Block Bitmap*).
+- **Interruption Resilience & Auto-Resync:**
+  - Jika koneksi WebRTC terputus akibat gangguan sinyal nirkabel (roaming Wi-Fi ke seluler), state transfer tidak di-abort. Sistem memasuki fase `TRANSMISSION_PAUSED // RECONNECTING`.
+  - Begitu signaling berhasil menyambungkan kembali tunnel WebRTC, penerima mengirim paket kontrol `RESUME_REQUEST { fileId, lastVerifiedBlock, blockBitmap }`.
+  - Pengirim melompat langsung ke offset byte yang belum diterima (`file.slice(offset)`), menghemat bandwidth dan waktu tanpa harus mengulang pengiriman berkas dari 0%.
+

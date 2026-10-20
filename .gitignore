@@ -1,0 +1,51 @@
+# ==============================================================================
+# ZER0PASS MONOREPO — ROOT .GITIGNORE
+# ==============================================================================
+
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Production & Development Builds
+dist/
+dist-ssr/
+build/
+*.tsbuildinfo
+
+# Environment & Local Secrets
+.env
+.env.local
+.env.*.local
+
+# IDE, Editor & Workspace Configurations
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Operating System Caches & Metadata
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# Runtime Logs & Debug Dumps
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Test, Coverage & Cache Artifacts
+coverage/
+.nyc_output/
+.turbo/
+.cache/
+tmp/
+temp/
