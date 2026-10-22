@@ -20,6 +20,7 @@ const { WebSocketServer, WebSocket } = require('ws');
 // ─────────────────────────────────────────────
 const rooms = new Map();
 const graceTimeouts = new Map();
+const roomRejoinDebounce = new Map();
 const GRACE_PERIOD_MS = 90_000; // 90 seconds reconnect window
 
 // ─────────────────────────────────────────────
@@ -112,6 +113,7 @@ function cleanupPeer(ws, isDeliberate = false) {
       partner._zer0passRoomId = null;
     }
     rooms.delete(roomId);
+    roomRejoinDebounce.delete(roomId);
     return;
   }
 
@@ -133,6 +135,7 @@ function cleanupPeer(ws, isDeliberate = false) {
         partner._zer0passRoomId = null;
       }
       rooms.delete(roomId);
+      roomRejoinDebounce.delete(roomId);
     }
   }, GRACE_PERIOD_MS);
 
@@ -198,6 +201,7 @@ function handleMessage(ws, raw) {
       peers.add(ws);
       rooms.set(roomId, peers);
       ws._zer0passRoomId = roomId;
+      ws._zer0passRole = 'TRANSMITTER';
       // No broadcast; client already knows its own token
       break;
     }
@@ -241,6 +245,7 @@ function handleMessage(ws, raw) {
       // Valid join – admit second peer
       peers.add(ws);
       ws._zer0passRoomId = roomId;
+      ws._zer0passRole = 'RECEIVER';
 
       // Notify BOTH peers to begin WebRTC handshake
       for (const peer of peers) {
@@ -273,29 +278,70 @@ function handleMessage(ws, raw) {
         return;
       }
 
-      if (peers.size < 2) {
-        // Cancel grace period countdown
-        if (graceTimeouts.has(roomId)) {
-          clearTimeout(graceTimeouts.get(roomId));
-          graceTimeouts.delete(roomId);
-        }
-
-        peers.add(ws);
-        ws._zer0passRoomId = roomId;
-
-        safeSend(ws, { type: 'REJOIN_SUCCESS', roomId });
-
-        // Notify BOTH peers that link is restored so WebRTC renegotiation begins
-        for (const peer of peers) {
-          safeSend(peer, { type: 'PEER_REJOINED', roomId });
-        }
-      } else {
-        safeSend(ws, {
-          type: 'ERROR',
-          code: 'ROOM_FULL',
-          message: 'Room already occupied.',
-        });
+      // Cancel grace period countdown
+      if (graceTimeouts.has(roomId)) {
+        clearTimeout(graceTimeouts.get(roomId));
+        graceTimeouts.delete(roomId);
       }
+
+      // Evict dead or closing sockets
+      for (const p of peers) {
+        if (p !== ws && p.readyState !== 1) { // 1 = OPEN
+          peers.delete(p);
+          p._zer0passRoomId = null;
+        }
+      }
+
+      // If room still has 2 peers and ws is not one of them, evict the stale socket matching role or oldest
+      if (peers.size >= 2 && !peers.has(ws)) {
+        let evicted = false;
+        if (msg.role) {
+          for (const p of peers) {
+            if (p._zer0passRole === msg.role) {
+              peers.delete(p);
+              p._zer0passRoomId = null;
+              try { p.close(); } catch {}
+              evicted = true;
+              break;
+            }
+          }
+        }
+        if (!evicted) {
+          const iter = peers.values();
+          const first = iter.next().value;
+          if (first) {
+            peers.delete(first);
+            first._zer0passRoomId = null;
+            try { first.close(); } catch {}
+          }
+        }
+      }
+
+      peers.add(ws);
+      ws._zer0passRoomId = roomId;
+      if (msg.role) {
+        ws._zer0passRole = msg.role;
+      }
+
+      safeSend(ws, { type: 'REJOIN_SUCCESS', roomId });
+
+      // Notify BOTH peers that link is restored so WebRTC renegotiation begins (debounced to avoid ping-pong storms)
+      if (peers.size >= 2) {
+        const now = Date.now();
+        const lastRejoin = roomRejoinDebounce.get(roomId) || 0;
+        if (now - lastRejoin > 1000) {
+          roomRejoinDebounce.set(roomId, now);
+          for (const peer of peers) {
+            safeSend(peer, { type: 'PEER_REJOINED', roomId, initiatorRole: 'host' });
+          }
+        }
+      }
+      break;
+    }
+
+    // ── PING / PONG (Application-Level Heartbeat) ──────────
+    case 'PING': {
+      safeSend(ws, { type: 'PONG', timestamp: Date.now() });
       break;
     }
 

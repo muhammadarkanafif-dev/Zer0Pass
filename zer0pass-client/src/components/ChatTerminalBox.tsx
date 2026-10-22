@@ -217,13 +217,16 @@ export function ChatTerminalBox({
     if (!trimmed || !isConnected) return
     onSendMessage(trimmed, chatMode)
     setInputText('')
+    setTimeout(() => {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+    }, 50)
   }
 
   return (
-    <div className="flex flex-col gap-2.5 sm:gap-3 h-[320px] sm:h-[400px] lg:h-full min-w-0 w-full">
+    <div className="flex flex-col gap-2.5 sm:gap-3 h-[320px] sm:h-[380px] lg:h-[460px] xl:h-[520px] max-h-[75vh] min-w-0 w-full">
       {/* Scrollable Message History — Industrial Scrollbar */}
       <div
-        className="industrial-scrollbar flex-1 overflow-y-auto overflow-x-hidden font-mono text-xs bg-zinc-50 border border-zinc-200 dark:bg-zinc-900/40 dark:border-zinc-700/90 rounded-sm p-2.5 sm:p-3 space-y-2 min-w-0"
+        className="industrial-scrollbar flex-1 overflow-y-auto overflow-x-hidden font-mono text-xs bg-zinc-50 border border-zinc-200 dark:bg-zinc-900/40 dark:border-zinc-700/90 rounded-sm p-2.5 sm:p-3 space-y-2 min-w-0 overscroll-contain"
         aria-live="polite"
       >
         {messages.length === 0 ? (
@@ -252,13 +255,13 @@ export function ChatTerminalBox({
           <button
             type="button"
             onClick={() => setChatMode(chatMode === 'STANDARD' ? 'SECRET_BEAM' : 'STANDARD')}
-            className={`px-2 py-1 rounded-none border transition-all duration-100 flex items-center gap-1 cursor-pointer font-mono ${
+            className={`px-2.5 py-1.5 rounded-none border transition-all duration-100 flex items-center gap-1.5 cursor-pointer font-mono min-h-[34px] ${
               chatMode === 'SECRET_BEAM'
                 ? 'bg-amber-100 border-amber-500 text-amber-800 dark:bg-amber-950/60 dark:border-amber-400 dark:text-amber-300 font-bold'
                 : 'bg-zinc-100 border-zinc-300 text-zinc-600 dark:bg-zinc-900 dark:border-zinc-700 dark:text-zinc-400 hover:border-zinc-400'
             }`}
           >
-            {chatMode === 'SECRET_BEAM' ? <Lock size={11} /> : <Terminal size={11} />}
+            {chatMode === 'SECRET_BEAM' ? <Lock size={12} /> : <Terminal size={12} />}
             {chatMode === 'SECRET_BEAM' ? (t?.modeSecretBeam ?? 'MODE: SECRET BEAM') : (t?.modeStandard ?? 'MODE: STANDARD')}
           </button>
         </div>
@@ -267,10 +270,10 @@ export function ChatTerminalBox({
           type="button"
           disabled={!isConnected}
           onClick={onBeamClipboard}
-          className="px-2.5 py-1 rounded-none border border-emerald-600/50 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-500/50 dark:text-emerald-300 hover:bg-emerald-600 hover:text-white dark:hover:bg-emerald-500 dark:hover:text-zinc-950 transition-all duration-100 flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed font-mono font-semibold"
+          className="px-3 py-1.5 rounded-none border border-emerald-600/50 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-500/50 dark:text-emerald-300 hover:bg-emerald-600 hover:text-white dark:hover:bg-emerald-500 dark:hover:text-zinc-950 transition-all duration-100 flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed font-mono font-semibold min-h-[34px]"
           title="Instant Beam from Clipboard"
         >
-          <Zap size={11} />
+          <Zap size={12} />
           {t?.btnBeamClipboard ?? 'BEAM CLIPBOARD'}
         </button>
       </div>
@@ -290,6 +293,20 @@ export function ChatTerminalBox({
             type={chatMode === 'SECRET_BEAM' ? 'password' : 'text'}
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault()
+                handleSubmit()
+              }
+            }}
+            onFocus={() => {
+              setTimeout(() => {
+                chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+              }, 150)
+            }}
+            enterKeyHint="send"
+            autoCapitalize="sentences"
+            autoComplete="off"
             disabled={!isConnected}
             placeholder={
               chatMode === 'SECRET_BEAM'
@@ -313,7 +330,7 @@ export function ChatTerminalBox({
           type="submit"
           disabled={!inputText.trim() || !isConnected}
           className={[
-            'min-h-[42px] px-3.5 py-2.5 rounded-sm text-xs font-medium border shrink-0',
+            'min-h-[42px] px-4 py-2.5 rounded-sm text-xs font-medium border shrink-0',
             'transition-all duration-100 ease-out',
             'flex items-center justify-center gap-1.5',
             inputText.trim() && isConnected

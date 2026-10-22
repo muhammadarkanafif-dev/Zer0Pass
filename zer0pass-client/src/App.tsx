@@ -76,6 +76,9 @@ interface FileQueueItem {
   fingerprint?: string
   crc32?: string
   expectedCrc32?: string
+  receivedBytes?: number
+  totalBytes?: number
+  isResumeAttempt?: boolean
   quarantineReason?: 'DANGEROUS_FILE' | 'INTEGRITY_MISMATCH'
   isForceSaved?: boolean
   isDiscarded?: boolean
@@ -83,6 +86,40 @@ interface FileQueueItem {
   bundleFileCount?: number
   isResumed?: boolean
   resumedFromOffset?: number
+}
+
+export interface QuarantinedBlobItem {
+  blob: Blob
+  fileName: string
+  fileId: string
+  fingerprint?: string
+}
+
+/**
+ * Robust cross-browser and mobile-friendly file downloader.
+ * Appends link to document body, triggers click, and defers object URL
+ * revocation by 60 seconds to ensure mobile Safari, Chrome Android, and
+ * Windows Explorer finish writing the blob to disk.
+ */
+function triggerDownload(blob: Blob, fileName: string): void {
+  if (typeof document === 'undefined') return
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.style.display = 'none'
+  a.href = url
+  a.download = fileName
+  document.body.appendChild(a)
+  a.click()
+  setTimeout(() => {
+    try {
+      if (a.parentNode) {
+        a.parentNode.removeChild(a)
+      }
+      URL.revokeObjectURL(url)
+    } catch {
+      // ignore cleanup errors
+    }
+  }, 60000)
 }
 
 type ErrorKey = keyof TranslationSchema['errors']
@@ -119,10 +156,39 @@ function getSignalingUrl(): string {
 
 const SIGNALING_URL = getSignalingUrl()
 const STUN_SERVER = 'stun:stun.l.google.com:19302'
-const CHUNK_SIZE = 65536 // 64 KB
-const BUFFER_HIGH = CHUNK_SIZE * 8
+const CHUNK_PAYLOAD_SIZE = 60 * 1024 // 60 KB payload per multiplexed binary packet (strictly < 64 KB SCTP limit)
+const READ_WINDOW_SIZE = 1024 * 1024 // 1 MB Macro-slice disk read window
+const BUFFER_HIGH = 512 * 1024 // 512 KB High-Water Mark (prevents SCTP queue overflow on Android Chrome)
+const BUFFER_LOW = 128 * 1024 // 128 KB Low-Water Mark threshold for bufferedamountlow
+const MAX_CONCURRENT_STREAMS = 3 // Up to 3 parallel concurrent file transfer streams
 const MAX_FILE_SIZE = 1_073_741_824 // 1 GB
-const THROTTLE_INTERVAL_MS = 120 // 120 ms throttle for smooth 60 FPS UI
+const THROTTLE_INTERVAL_MS = 120 // 120 ms UI render cap (anti CPU freeze)
+const PING_INTERVAL_MS = 3000 // 3s application-level heartbeat
+
+// ─── Binary Multiplexing Framing Helpers (Zero GC Overhead) ──────────────────
+
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
+
+function encodeMultiplexedChunkPrecomputed(idBytes: Uint8Array, payload: Uint8Array): Uint8Array {
+  const totalLen = 1 + idBytes.length + payload.length
+  const packet = new Uint8Array(totalLen)
+  packet[0] = idBytes.length
+  packet.set(idBytes, 1)
+  packet.set(payload, 1 + idBytes.length)
+  return packet
+}
+
+function decodeMultiplexedChunk(buffer: ArrayBuffer): { transferId: string; payload: Uint8Array } | null {
+  if (buffer.byteLength < 2) return null
+  const view = new Uint8Array(buffer)
+  const idLen = view[0]
+  if (buffer.byteLength < 1 + idLen) return null
+  const idBytes = view.subarray(1, 1 + idLen)
+  const transferId = textDecoder.decode(idBytes)
+  const payload = view.subarray(1 + idLen)
+  return { transferId, payload }
+}
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -276,6 +342,21 @@ function PayloadMetricsBar({ fileQueue, t }: PayloadMetricsProps) {
   )
 }
 
+// ─── Receiver Multi-Stream State Interface ───────────────────────────────────
+
+interface ReceiverStreamState {
+  fileId: string
+  fingerprint?: string
+  fileName: string
+  fileSize: number
+  fileType: string
+  isFolderBundle?: boolean
+  bundleFileCount?: number
+  chunks: Uint8Array[]
+  receivedBytes: number
+  crcState: number
+}
+
 // ─── App ─────────────────────────────────────────────────────────────────────
 
 export default function App() {
@@ -340,25 +421,17 @@ export default function App() {
     setRole(newRole)
   }, [])
 
-  // ── File transfer state ───────────────────────────────────────────────────
-  const inboundChunksRef = useRef<ArrayBuffer[]>([])
-  const inboundMetaRef = useRef<{
-    fileId: string
-    fingerprint?: string
-    fileName: string
-    fileSize: number
-    fileType: string
-    isFolderBundle?: boolean
-    bundleFileCount?: number
-  } | null>(null)
-  const inboundReceivedRef = useRef(0)
+  // ── Multi-Stream File Transfer State ──────────────────────────────────────
   const outboundQueueRef = useRef<FileQueueItem[]>([])
-  const isSendingRef = useRef(false)
-  const outboundCrcRef = useRef<number>(createCrc32State())
-  const inboundCrcRef = useRef<number>(createCrc32State())
-  const quarantinedBlobsRef = useRef<Map<string, { blob: Blob; fileName: string }>>(new Map())
+  const activeSendingStreamsRef = useRef<Set<string>>(new Set())
+  const inFlightTransfersRef = useRef<Set<string>>(new Set())
+  const activeTransferAbortRef = useRef<Map<string, AbortController>>(new Map())
+  const senderCheckpointsRef = useRef<Map<string, Map<number, number>>>(new Map())
+  const receiverStreamsRef = useRef<Map<string, ReceiverStreamState>>(new Map())
+  const quarantinedBlobsRef = useRef<Map<string, QuarantinedBlobItem>>(new Map())
+  const messageQueueRef = useRef<Promise<void>>(Promise.resolve())
 
-  // ── Wave 2: Active Sender & Partial Receiver Retention Maps ───────────────
+  // Wave 2 & Turbo: Active Sender & Partial Receiver Retention Maps
   const activeSenderFilesRef = useRef<Map<string, {
     file: File
     transferId: string
@@ -367,7 +440,7 @@ export default function App() {
   }>>(new Map())
 
   const partialReceiverBuffersRef = useRef<Map<string, {
-    chunks: ArrayBuffer[]
+    chunks: Uint8Array[]
     receivedBytes: number
     crcState: number
     totalBytes: number
@@ -381,15 +454,16 @@ export default function App() {
   const isExplicitDisconnectRef = useRef(false)
   const isNetworkInterruptedRef = useRef(false)
   const [isNetworkInterrupted, setIsNetworkInterrupted] = useState(false)
-  const pausedFileIdsRef = useRef<Set<string>>(new Set())
+  const transferEpochRef = useRef(0)
+  const lastRejoinTimestampRef = useRef<number>(0)
 
-  // ── Wave 2: RAW Folder Bundling State ─────────────────────────────────────
+  // Wave 2: RAW Folder Bundling State
   const [isBundlingFolder, setIsBundlingFolder] = useState(false)
   const [bundlingCount, setBundlingCount] = useState(0)
 
-  // ── Throttling timestamp refs ─────────────────────────────────────────────
-  const lastOutboundUpdateRef = useRef<number>(0)
-  const lastInboundUpdateRef = useRef<number>(0)
+  // ── UI Telemetry Throttling Refs (120ms Render Cap — Anti CPU Freeze) ──────
+  const fileProgressRef = useRef<Map<string, { progress: number; sent: number; status: FileQueueItem['status'] }>>(new Map())
+  const uiSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   // ── UI state ─────────────────────────────────────────────────────────────
   const [signalingOnline, setSignalingOnline] = useState(false)
@@ -574,29 +648,110 @@ export default function App() {
     return `${file.name}_${file.size}_${file.lastModified || 0}`
   }, [])
 
+  // ── UI Telemetry Throttler (120ms Render Cap — Anti CPU Freeze) ───────────
+  const scheduleUiSync = useCallback((forceImmediate = false) => {
+    const syncToState = () => {
+      if (fileProgressRef.current.size === 0) return
+      setFileQueue((prev) => {
+        let changed = false
+        const updated = prev.map((item) => {
+          const prog = fileProgressRef.current.get(item.fileId)
+          if (!prog) return item
+          if (
+            item.progress !== prog.progress ||
+            item.status !== prog.status
+          ) {
+            changed = true
+            return {
+              ...item,
+              progress: prog.progress,
+              status: prog.status,
+            }
+          }
+          return item
+        })
+        return changed ? updated : prev
+      })
+      if (dcRef.current) {
+        setBufferUsage(dcRef.current.bufferedAmount)
+      }
+    }
+
+    if (forceImmediate) {
+      if (uiSyncTimerRef.current) {
+        clearTimeout(uiSyncTimerRef.current)
+        uiSyncTimerRef.current = null
+      }
+      syncToState()
+      return
+    }
+
+    if (!uiSyncTimerRef.current) {
+      uiSyncTimerRef.current = setTimeout(() => {
+        uiSyncTimerRef.current = null
+        syncToState()
+      }, THROTTLE_INTERVAL_MS)
+    }
+  }, [])
+
+  const teardownWebRtc = useCallback(() => {
+    messageQueueRef.current = Promise.resolve()
+    inFlightTransfersRef.current.clear()
+    if (dcRef.current) {
+      const oldDc = dcRef.current
+      dcRef.current = null
+      oldDc.onopen = null
+      oldDc.onclose = null
+      oldDc.onerror = null
+      oldDc.onmessage = null
+      try {
+        oldDc.close()
+      } catch {
+        // ignore
+      }
+    }
+    if (pcRef.current) {
+      const oldPc = pcRef.current
+      pcRef.current = null
+      oldPc.onconnectionstatechange = null
+      oldPc.oniceconnectionstatechange = null
+      oldPc.onicecandidate = null
+      oldPc.ondatachannel = null
+      try {
+        oldPc.close()
+      } catch {
+        // ignore
+      }
+    }
+  }, [])
+
   const fullReset = useCallback((keepError?: ErrorDescriptor | null) => {
     isExplicitDisconnectRef.current = true
-    dcRef.current?.close()
-    dcRef.current = null
-    pcRef.current?.close()
-    pcRef.current = null
+    if (uiSyncTimerRef.current) {
+      clearTimeout(uiSyncTimerRef.current)
+      uiSyncTimerRef.current = null
+    }
+
+    // Abort and clear all active sending streams
+    activeTransferAbortRef.current.forEach((ctrl) => ctrl.abort())
+    activeTransferAbortRef.current.clear()
+    activeSendingStreamsRef.current.clear()
+    inFlightTransfersRef.current.clear()
+    senderCheckpointsRef.current.clear()
+    receiverStreamsRef.current.clear()
+    fileProgressRef.current.clear()
+
+    teardownWebRtc()
     roomIdRef.current = null
     iceCandidatesQueueRef.current = []
-    inboundChunksRef.current = []
-    inboundMetaRef.current = null
-    inboundReceivedRef.current = 0
     outboundQueueRef.current = []
-    isSendingRef.current = false
-    lastOutboundUpdateRef.current = 0
-    lastInboundUpdateRef.current = 0
     quarantinedBlobsRef.current.clear()
+    messageQueueRef.current = Promise.resolve()
     activeSenderFilesRef.current.clear()
     partialReceiverBuffersRef.current.clear()
-    pausedFileIdsRef.current.clear()
+    transferEpochRef.current++
     isNetworkInterruptedRef.current = false
     setIsNetworkInterrupted(false)
-    outboundCrcRef.current = createCrc32State()
-    inboundCrcRef.current = createCrc32State()
 
     updateRole(null)
     setPhase(keepError ? 'ERROR' : 'IDLE')
@@ -621,7 +776,7 @@ export default function App() {
 
     if (keepError) setActiveError(keepError)
     else setActiveError(null)
-  }, [updateRole])
+  }, [teardownWebRtc, updateRole])
 
   const handleNetworkInterrupted = useCallback(() => {
     if (isExplicitDisconnectRef.current) return
@@ -629,16 +784,49 @@ export default function App() {
     isNetworkInterruptedRef.current = true
     setIsNetworkInterrupted(true)
 
-    // Halt sending loop
-    isSendingRef.current = false
+    // Abort all in-flight streams immediately to prevent deadlock
+    activeTransferAbortRef.current.forEach((ctrl) => ctrl.abort())
+    activeTransferAbortRef.current.clear()
+    activeSendingStreamsRef.current.clear()
+    transferEpochRef.current++
 
-    // Mark active transferring files in fileQueue as INTERRUPTED
+    // Mark active transferring items in outbound queue as INTERRUPTED
+    outboundQueueRef.current.forEach((item) => {
+      if (item.status === 'TRANSFERRING') {
+        item.status = 'INTERRUPTED'
+        fileProgressRef.current.set(item.fileId, {
+          progress: item.progress,
+          sent: item.resumedFromOffset || 0,
+          status: 'INTERRUPTED',
+        })
+      }
+    })
+
+    // Mark in fileQueue state
     setFileQueue((prev) =>
       prev.map((q) =>
         q.status === 'TRANSFERRING' ? { ...q, status: 'INTERRUPTED' } : q
       )
     )
-  }, [])
+    scheduleUiSync(true)
+
+    // PROACTIVE AUTO-RECONNECT: If signaling is alive, ask server to renegotiate WebRTC (throttled to 1000ms)
+    const now = Date.now()
+    if (now - lastRejoinTimestampRef.current >= 1000) {
+      lastRejoinTimestampRef.current = now
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && roomIdRef.current) {
+        try {
+          wsRef.current.send(JSON.stringify({
+            type: 'REJOIN_ROOM',
+            roomId: roomIdRef.current,
+            role: roleRef.current,
+          }))
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [scheduleUiSync])
 
   // ─────────────────────────────────────────────────────────────────────────
   //  User Disconnect & Session Termination Handler
@@ -677,51 +865,116 @@ export default function App() {
   }, [isSessionActive, handleDisconnect])
 
   const wakeLockRef = useRef<WakeLockSentinel | null>(null)
+  const noSleepVideoRef = useRef<HTMLVideoElement | null>(null)
 
-  // ── Screen Wake Lock API Guard ──────────────────────────────────────────
+  // ── Universal Screen Lock Keep-Awake Guard (Dual Engine: WakeLock API + Silent Video Loop)
   useEffect(() => {
-    if (!isSessionActive || typeof navigator === 'undefined' || !('wakeLock' in navigator)) {
+    if (!isSessionActive) {
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => {})
+        wakeLockRef.current = null
+      }
+      if (noSleepVideoRef.current) {
+        noSleepVideoRef.current.pause()
+      }
       return
     }
 
-    let released = false
+    let isDisposed = false
 
-    const requestWakeLock = async () => {
-      try {
-        if (!released && navigator.wakeLock) {
-          const sentinel = await navigator.wakeLock.request('screen')
-          if (released) {
-            await sentinel.release()
-          } else {
-            wakeLockRef.current = sentinel
-            sentinel.onrelease = () => {
-              if (wakeLockRef.current === sentinel) {
-                wakeLockRef.current = null
+    // 1. Silent Video Loop (Universal bypass for iOS Safari, Android Chrome, and non-HTTPS LAN)
+    const BLANK_MP4_URI =
+      'data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAAu1tZGF0AAACrQYF//+//8m+P5OXfBeLGOfKE3xkODvFZuBflHv/+VwJIta6cbpIo4ABLoKBaYTkTAAAC7m1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+//wAAADFhdmNDAWQACv/hABhnZAAKrNlCjfkhAAADAAEAAAMAAg8SJZYBAAZo6+JLIsAAAAAYc3R0cwAAAAAAAAABAAAAAQAAQAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAC5QAAAAEAAAAUc3RjbwAAAAAAAAABAAAAMAAAAGJ1ZHRhAAAAWm1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALWlsc3QAAAAlqXRvbwAAAB1kYXRhAAAAAQAAAABMYXZmNTguMTIuMTAw'
+
+    if (!noSleepVideoRef.current) {
+      const vid = document.createElement('video')
+      vid.setAttribute('playsinline', '')
+      vid.setAttribute('webkit-playsinline', '')
+      vid.setAttribute('muted', '')
+      vid.setAttribute('loop', '')
+      vid.muted = true
+      vid.loop = true
+      vid.playsInline = true
+      vid.style.position = 'fixed'
+      vid.style.top = '-9999px'
+      vid.style.left = '-9999px'
+      vid.style.width = '1px'
+      vid.style.height = '1px'
+      vid.style.opacity = '0'
+      vid.style.pointerEvents = 'none'
+      vid.src = BLANK_MP4_URI
+      document.body.appendChild(vid)
+      noSleepVideoRef.current = vid
+    }
+
+    const acquireScreenLock = async () => {
+      if (isDisposed) return
+
+      // Play video loop (works across iOS Safari & Android on HTTP and HTTPS)
+      if (noSleepVideoRef.current) {
+        try {
+          if (noSleepVideoRef.current.paused) {
+            await noSleepVideoRef.current.play()
+          }
+        } catch {
+          // Will be auto-played on touch/gesture below
+        }
+      }
+
+      // Native Screen Wake Lock API (where supported in secure contexts)
+      if (typeof navigator !== 'undefined' && 'wakeLock' in navigator && navigator.wakeLock) {
+        try {
+          if (!wakeLockRef.current) {
+            const sentinel = await navigator.wakeLock.request('screen')
+            if (isDisposed) {
+              await sentinel.release()
+            } else {
+              wakeLockRef.current = sentinel
+              sentinel.onrelease = () => {
+                if (wakeLockRef.current === sentinel) {
+                  wakeLockRef.current = null
+                }
               }
             }
           }
+        } catch {
+          // Fallback handled by video loop
         }
-      } catch {
-        // Silently ignore in compliance with Zero-Log policy (e.g. non-HTTPS LAN)
       }
     }
 
-    requestWakeLock()
+    acquireScreenLock()
+
+    // Re-acquire on user touch/click (essential for iOS Safari gesture policy)
+    const handleUserInteraction = () => {
+      if (isSessionActive) {
+        acquireScreenLock()
+      }
+    }
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible' && isSessionActive) {
-        requestWakeLock()
+        acquireScreenLock()
       }
     }
 
     document.addEventListener('visibilitychange', handleVisibilityChange)
+    window.addEventListener('touchstart', handleUserInteraction, { passive: true })
+    window.addEventListener('touchend', handleUserInteraction, { passive: true })
+    window.addEventListener('click', handleUserInteraction, { passive: true })
 
     return () => {
-      released = true
+      isDisposed = true
       document.removeEventListener('visibilitychange', handleVisibilityChange)
+      window.removeEventListener('touchstart', handleUserInteraction)
+      window.removeEventListener('touchend', handleUserInteraction)
+      window.removeEventListener('click', handleUserInteraction)
       if (wakeLockRef.current) {
         wakeLockRef.current.release().catch(() => {})
         wakeLockRef.current = null
+      }
+      if (noSleepVideoRef.current) {
+        noSleepVideoRef.current.pause()
       }
     }
   }, [isSessionActive])
@@ -747,172 +1000,473 @@ export default function App() {
   }, [isSessionActive])
 
   // ─────────────────────────────────────────────────────────────────────────
-  //  DataChannel send logic (sequential, backpressure-safe, throttled)
+  //  Multi-Stream Turbo Sender Engine (2MB Macro-Read + 4MB Backpressure)
   // ─────────────────────────────────────────────────────────────────────────
 
-  const sendNextChunkRef = useRef<((item: FileQueueItem, offset: number, resolve: () => void) => void) | null>(null)
+  const processSendQueueRef = useRef<(() => void) | null>(null)
 
-  const sendNextChunk = useCallback(
-    (item: FileQueueItem, offset: number, resolve: () => void) => {
-      const dc = dcRef.current
-      if (!dc || dc.readyState !== 'open' || !item.file) {
-        if (!isExplicitDisconnectRef.current && offset < item.fileSize) {
-          item.resumedFromOffset = offset
-          item.status = 'INTERRUPTED'
-          setFileQueue((prev) =>
-            prev.map((q) =>
-              q.fileId === item.fileId ? { ...q, status: 'INTERRUPTED', resumedFromOffset: offset } : q
-            )
-          )
+  const waitForDcDrain = useCallback(
+    (dc: RTCDataChannel, abortSignal?: AbortSignal, maxWaitMs = 250): Promise<void> => {
+      if (dc.bufferedAmount <= BUFFER_LOW || abortSignal?.aborted) {
+        return Promise.resolve()
+      }
+      return new Promise<void>((resolve) => {
+        let pollTimer: ReturnType<typeof setInterval> | null = null
+        let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+        let done = false
+
+        const cleanup = () => {
+          done = true
+          if (pollTimer) clearInterval(pollTimer)
+          if (timeoutTimer) clearTimeout(timeoutTimer)
+          dc.removeEventListener('bufferedamountlow', onDrain)
+          if (abortSignal) abortSignal.removeEventListener('abort', onAbort)
         }
-        resolve()
-        return
-      }
 
-      if (isNetworkInterruptedRef.current || pausedFileIdsRef.current.has(item.fileId)) {
-        item.resumedFromOffset = offset
-        resolve()
-        return
-      }
-
-      if (offset >= item.fileSize) { resolve(); return }
-
-      const waitForDrain = (cb: () => void) => {
-        if (dc.bufferedAmount <= BUFFER_HIGH) { cb(); return }
-        dc.onbufferedamountlow = () => { dc.onbufferedamountlow = null; cb() }
-      }
-
-      waitForDrain(() => {
-        if (!dcRef.current || dcRef.current.readyState !== 'open' || isNetworkInterruptedRef.current || pausedFileIdsRef.current.has(item.fileId)) {
+        const onDrain = () => {
+          if (done) return
+          cleanup()
           resolve()
-          return
         }
 
-        const slice = item.file!.slice(offset, offset + CHUNK_SIZE)
-        slice.arrayBuffer().then((buf) => {
-          if (!dcRef.current || dcRef.current.readyState !== 'open' || isNetworkInterruptedRef.current || pausedFileIdsRef.current.has(item.fileId)) {
-            resolve()
-            return
+        const onAbort = () => {
+          if (done) return
+          cleanup()
+          resolve()
+        }
+
+        dc.addEventListener('bufferedamountlow', onDrain)
+        if (abortSignal) abortSignal.addEventListener('abort', onAbort)
+
+        if (maxWaitMs > 0) {
+          timeoutTimer = setTimeout(onDrain, maxWaitMs)
+        }
+
+        // Active micro-poll fallback (50ms) for iOS Safari WebKit SCTP reliability
+        pollTimer = setInterval(() => {
+          if (dc.bufferedAmount <= BUFFER_LOW || dc.readyState !== 'open') {
+            onDrain()
           }
-
-          // Incremental CRC-32 update on outbound slice
-          outboundCrcRef.current = updateCrc32(outboundCrcRef.current, new Uint8Array(buf))
-
-          dcRef.current.send(buf)
-          const sent = Math.min(offset + CHUNK_SIZE, item.fileSize)
-          const progress = Math.round((sent / item.fileSize) * 100)
-          const isLastChunk = sent >= item.fileSize
-          const now = performance.now()
-
-          item.resumedFromOffset = sent
-
-          // Throttled UI state update (BYPASS on last chunk to guarantee accurate 100%)
-          if (isLastChunk || now - lastOutboundUpdateRef.current >= THROTTLE_INTERVAL_MS) {
-            lastOutboundUpdateRef.current = now
-            setBufferUsage(dcRef.current.bufferedAmount)
-            setFileQueue((prev) =>
-              prev.map((q) =>
-                q.fileId === item.fileId ? { ...q, progress, status: 'TRANSFERRING', resumedFromOffset: sent } : q
-              )
-            )
-          }
-
-          sendNextChunkRef.current?.(item, offset + CHUNK_SIZE, resolve)
-        }).catch(() => resolve())
+        }, 50)
       })
     },
     []
   )
 
-  useEffect(() => {
-    sendNextChunkRef.current = sendNextChunk
-  }, [sendNextChunk])
+  const startFileStream = useCallback(
+    async (item: FileQueueItem, abortSignal: AbortSignal) => {
+      // ── Strict Single-Flight Transfer Lock ──
+      if (inFlightTransfersRef.current.has(item.fileId)) {
+        return
+      }
+      inFlightTransfersRef.current.add(item.fileId)
 
-  const processSendQueue = useCallback(async () => {
-    if (isSendingRef.current) return
+      const dc = dcRef.current
+      if (!dc || dc.readyState !== 'open' || !item.file || abortSignal.aborted) {
+        inFlightTransfersRef.current.delete(item.fileId)
+        activeSendingStreamsRef.current.delete(item.fileId)
+        activeTransferAbortRef.current.delete(item.fileId)
+        return
+      }
+
+      const file = item.file
+      const fileId = item.fileId
+      const idBytes = textEncoder.encode(fileId) // Precompute once per stream
+      const fingerprint = item.fingerprint || getFileFingerprint(file)
+
+      // Ensure checkpoints map exists for this file
+      if (!senderCheckpointsRef.current.has(fileId)) {
+        senderCheckpointsRef.current.set(fileId, new Map([[0, createCrc32State()]]))
+      }
+      const checkpointMap = senderCheckpointsRef.current.get(fileId)!
+
+      // Deterministic Resume: only resume if explicitly flagged from interrupted/paused state with > 0 bytes
+      const isResume = Boolean((item.isResumeAttempt || item.isResumed) && (item.resumedFromOffset || 0) > 0)
+      const startOffset = isResume ? (item.resumedFromOffset || 0) : 0
+      item.isResumed = isResume
+      item.resumedFromOffset = startOffset
+      item.isResumeAttempt = false // Guard consumed
+
+      let currentCrc: number
+
+      try {
+        // ── Instant Zero-Delay CRC32 Lookup from Checkpoint (< 1ms) ──
+        if (startOffset === 0) {
+          currentCrc = createCrc32State()
+          checkpointMap.set(0, currentCrc)
+        } else if (checkpointMap.has(startOffset)) {
+          currentCrc = checkpointMap.get(startOffset)!
+        } else {
+          // Fallback fast scan if checkpoint was not retained (e.g. fresh reload)
+          currentCrc = createCrc32State()
+          let scanOffset = 0
+          while (scanOffset < startOffset && !abortSignal.aborted) {
+            const scanEnd = Math.min(scanOffset + READ_WINDOW_SIZE, startOffset)
+            const sliceBuf = await file.slice(scanOffset, scanEnd).arrayBuffer()
+            currentCrc = updateCrc32(currentCrc, new Uint8Array(sliceBuf))
+            scanOffset = scanEnd
+            checkpointMap.set(scanOffset, currentCrc)
+          }
+        }
+      } catch {
+        inFlightTransfersRef.current.delete(fileId)
+        activeSendingStreamsRef.current.delete(fileId)
+        activeTransferAbortRef.current.delete(fileId)
+        return
+      }
+
+      if (abortSignal.aborted || !dcRef.current || dcRef.current.readyState !== 'open') {
+        inFlightTransfersRef.current.delete(fileId)
+        activeSendingStreamsRef.current.delete(fileId)
+        activeTransferAbortRef.current.delete(fileId)
+        return
+      }
+
+      // Notify peer that streaming for this fileId has started/resumed
+      try {
+        dc.send(
+          JSON.stringify({
+            type: isResume ? 'FILE_RESUME' : 'FILE_START',
+            fileId,
+            fingerprint,
+            fileName: item.fileName,
+            fileSize: item.fileSize,
+            fileType: item.fileType,
+            isFolderBundle: item.isFolderBundle,
+            bundleFileCount: item.bundleFileCount,
+            offsetBytes: startOffset,
+          })
+        )
+      } catch {
+        inFlightTransfersRef.current.delete(fileId)
+        activeSendingStreamsRef.current.delete(fileId)
+        activeTransferAbortRef.current.delete(fileId)
+        return
+      }
+
+      fileProgressRef.current.set(fileId, {
+        progress: Math.min(100, Math.round((startOffset / item.fileSize) * 100)),
+        sent: startOffset,
+        status: 'TRANSFERRING',
+      })
+      item.status = 'TRANSFERRING'
+      scheduleUiSync(true)
+
+      // ── 1MB Macro-Buffer Read Loop with In-Place Send Retry ──
+      let windowStart = startOffset
+      let transferFailed = false
+      let currentBytesSent = startOffset
+
+      try {
+        while (windowStart < file.size && !abortSignal.aborted) {
+          if (!dcRef.current || dcRef.current.readyState !== 'open' || isNetworkInterruptedRef.current) {
+            transferFailed = true
+            break
+          }
+
+          const windowEnd = Math.min(windowStart + READ_WINDOW_SIZE, file.size)
+          // SINGLE ASYNC DISK READ PER 1 MB MACRO-BLOCK
+          const windowBuffer = await file.slice(windowStart, windowEnd).arrayBuffer()
+          const windowBytes = new Uint8Array(windowBuffer)
+          let inWindowOffset = 0
+
+          while (inWindowOffset < windowBytes.byteLength && !abortSignal.aborted) {
+            const chunkEnd = Math.min(inWindowOffset + CHUNK_PAYLOAD_SIZE, windowBytes.byteLength)
+            const payload = windowBytes.subarray(inWindowOffset, chunkEnd)
+            const packet = encodeMultiplexedChunkPrecomputed(idBytes, payload)
+
+            // In-Place Send Retry (absorbs up to 25 glitches / ~5s without breaking loop)
+            let sentOk = false
+            let sendRetries = 0
+            const MAX_SEND_RETRIES = 25
+
+            while (!sentOk && sendRetries < MAX_SEND_RETRIES && !abortSignal.aborted) {
+              const currentDc = dcRef.current
+              const iceState = pcRef.current?.iceConnectionState
+              if (
+                !currentDc ||
+                currentDc.readyState !== 'open' ||
+                isNetworkInterruptedRef.current ||
+                iceState === 'disconnected' ||
+                iceState === 'failed'
+              ) {
+                break
+              }
+
+              // High-Water Mark Backpressure Check (512 KB)
+              if (currentDc.bufferedAmount >= BUFFER_HIGH) {
+                await waitForDcDrain(currentDc, abortSignal, 250)
+              }
+
+              try {
+                if (dcRef.current && dcRef.current.readyState === 'open') {
+                  dcRef.current.send(packet.buffer as ArrayBuffer)
+                  sentOk = true
+                } else {
+                  break
+                }
+              } catch {
+                sendRetries++
+                if (dcRef.current) {
+                  await waitForDcDrain(dcRef.current, abortSignal, 200)
+                } else {
+                  await new Promise((r) => setTimeout(r, 200))
+                }
+              }
+            }
+
+            if (!sentOk) {
+              transferFailed = true
+              break
+            }
+
+            // Synchronous in-memory CRC32 update only AFTER successful transmission
+            currentCrc = updateCrc32(currentCrc, payload)
+            const currentAbsoluteOffset = windowStart + inWindowOffset + payload.byteLength
+
+            // Record rolling checkpoint for instantaneous zero-delay auto-resume
+            checkpointMap.set(currentAbsoluteOffset, currentCrc)
+
+            inWindowOffset += payload.byteLength
+            currentBytesSent = currentAbsoluteOffset
+
+            const progress = Math.min(100, Math.round((currentBytesSent / item.fileSize) * 100))
+            fileProgressRef.current.set(fileId, {
+              progress,
+              sent: currentBytesSent,
+              status: 'TRANSFERRING',
+            })
+
+            // Throttled UI Telemetry (120ms Render Cap)
+            scheduleUiSync(false)
+          }
+
+          if (transferFailed) break
+          windowStart = windowEnd
+        }
+      } catch {
+        transferFailed = true
+      }
+
+      inFlightTransfersRef.current.delete(fileId)
+      activeSendingStreamsRef.current.delete(fileId)
+      activeTransferAbortRef.current.delete(fileId)
+
+      // Strict Incomplete Guard: If not 100%, ALWAYS set INTERRUPTED (Never FAILED)
+      if (abortSignal.aborted || transferFailed || currentBytesSent < item.fileSize) {
+        item.status = 'INTERRUPTED'
+        item.isResumeAttempt = true
+        item.resumedFromOffset = currentBytesSent
+        item.isResumed = false
+        checkpointMap.set(currentBytesSent, currentCrc)
+        fileProgressRef.current.set(fileId, {
+          progress: Math.min(99, Math.round((currentBytesSent / item.fileSize) * 100)),
+          sent: currentBytesSent,
+          status: 'INTERRUPTED',
+        })
+        scheduleUiSync(true)
+        return
+      }
+
+      // ── Transfer Completed Successfully ──
+      if (dcRef.current && dcRef.current.bufferedAmount > BUFFER_LOW) {
+        await waitForDcDrain(dcRef.current, abortSignal, 500)
+      }
+
+      const expectedHash = finalizeCrc32(currentCrc)
+      if (dcRef.current && dcRef.current.readyState === 'open') {
+        dcRef.current.send(
+          JSON.stringify({
+            type: 'FILE_END',
+            fileId,
+            fingerprint,
+            expectedHash,
+            totalBytes: item.fileSize,
+          })
+        )
+      }
+
+      item.status = 'COMPLETED'
+      item.progress = 100
+      item.crc32 = expectedHash
+      item.isResumeAttempt = false
+
+      fileProgressRef.current.set(fileId, {
+        progress: 100,
+        sent: item.fileSize,
+        status: 'COMPLETED',
+      })
+      scheduleUiSync(true)
+
+      activeSenderFilesRef.current.delete(fingerprint)
+      senderCheckpointsRef.current.delete(fileId)
+
+      const qIdx = outboundQueueRef.current.findIndex((q) => q.fileId === fileId)
+      if (qIdx !== -1) {
+        outboundQueueRef.current.splice(qIdx, 1)
+      }
+
+      // Schedule next streams from queue immediately
+      processSendQueueRef.current?.()
+    },
+    [getFileFingerprint, scheduleUiSync, waitForDcDrain]
+  )
+
+  // ── Concurrent Multi-Stream Scheduler (Up to 3 Concurrent Active Streams) ──
+  const processSendQueue = useCallback(() => {
     const dc = dcRef.current
     if (!dc || dc.readyState !== 'open') return
 
-    isSendingRef.current = true
-    dc.bufferedAmountLowThreshold = BUFFER_HIGH
-
-    while (outboundQueueRef.current.length > 0) {
-      if (!dcRef.current || dcRef.current.readyState !== 'open' || isNetworkInterruptedRef.current) {
-        break
-      }
-
-      const item = outboundQueueRef.current[0]
-      if (!item.file) { outboundQueueRef.current.shift(); continue }
-
-      if (pausedFileIdsRef.current.has(item.fileId)) {
-        break
-      }
-
-      const fingerprint = item.fingerprint || getFileFingerprint(item.file)
-      activeSenderFilesRef.current.set(fingerprint, {
-        file: item.file,
-        transferId: item.fileId,
-        isFolderBundle: item.isFolderBundle,
-        bundleFileCount: item.bundleFileCount,
-      })
-
-      const startOffset = item.resumedFromOffset || 0
-
-      // Fast-forward or initialize CRC32 state
-      if (startOffset === 0) {
-        outboundCrcRef.current = createCrc32State()
-      } else {
-        let crc = createCrc32State()
-        const headSlice = item.file.slice(0, startOffset)
-        const headBuf = await headSlice.arrayBuffer()
-        crc = updateCrc32(crc, new Uint8Array(headBuf))
-        outboundCrcRef.current = crc
-      }
-
-      dc.send(JSON.stringify({
-        type: startOffset > 0 ? 'FILE_RESUME' : 'FILE_START',
-        fileId: item.fileId,
-        fingerprint,
-        fileName: item.fileName,
-        fileSize: item.fileSize,
-        fileType: item.fileType,
-        isFolderBundle: item.isFolderBundle,
-        bundleFileCount: item.bundleFileCount,
-        offsetBytes: startOffset,
-      }))
-
-      await new Promise<void>((resolve) => sendNextChunk(item, startOffset, resolve))
-
-      if (isNetworkInterruptedRef.current || pausedFileIdsRef.current.has(item.fileId)) {
-        break
-      }
-
-      const expectedHash = finalizeCrc32(outboundCrcRef.current)
-
-      if (dcRef.current && dcRef.current.readyState === 'open') {
-        dc.send(JSON.stringify({
-          type: 'FILE_END',
-          fileId: item.fileId,
-          fingerprint,
-          expectedHash,
-          totalBytes: item.fileSize,
-        }))
-      }
-
-      // BYPASS throttle: strictly set progress to 100%, status COMPLETED, and record computed CRC32
-      setFileQueue((prev) =>
-        prev.map((q) =>
-          q.fileId === item.fileId ? { ...q, progress: 100, status: 'COMPLETED', crc32: expectedHash } : q
-        )
-      )
-      lastOutboundUpdateRef.current = 0
-      activeSenderFilesRef.current.delete(fingerprint)
-      outboundQueueRef.current.shift()
+    // If DataChannel is open, ensure network interrupted flag is cleared
+    if (isNetworkInterruptedRef.current) {
+      isNetworkInterruptedRef.current = false
+      setIsNetworkInterrupted(false)
     }
 
-    isSendingRef.current = false
-    setBufferUsage(0)
-  }, [sendNextChunk, getFileFingerprint])
+    dc.bufferedAmountLowThreshold = BUFFER_LOW
+
+    // Sanitize activeSendingStreamsRef to remove any ghost or stale IDs
+    const activeValidIds = new Set(
+      outboundQueueRef.current
+        .filter((q) => q.status === 'TRANSFERRING')
+        .map((q) => q.fileId)
+    )
+    for (const streamId of Array.from(activeSendingStreamsRef.current)) {
+      if (!activeValidIds.has(streamId)) {
+        activeSendingStreamsRef.current.delete(streamId)
+        inFlightTransfersRef.current.delete(streamId)
+        activeTransferAbortRef.current.get(streamId)?.abort()
+        activeTransferAbortRef.current.delete(streamId)
+      }
+    }
+
+    const availableSlots = MAX_CONCURRENT_STREAMS - activeSendingStreamsRef.current.size
+    if (availableSlots <= 0) return
+
+    const candidates = outboundQueueRef.current.filter(
+      (item) =>
+        item.file &&
+        (item.status === 'QUEUED' || item.status === 'INTERRUPTED') &&
+        !activeSendingStreamsRef.current.has(item.fileId) &&
+        !inFlightTransfersRef.current.has(item.fileId)
+    )
+
+    const toStart = candidates.slice(0, availableSlots)
+    for (const item of toStart) {
+      if (item.status === 'INTERRUPTED') {
+        item.isResumeAttempt = true
+        const fingerprint = item.fingerprint || getFileFingerprint(item.file!)
+        try {
+          dc.send(
+            JSON.stringify({
+              type: 'FILE_META',
+              fileId: item.fileId,
+              fingerprint,
+              fileName: item.fileName,
+              fileSize: item.fileSize,
+              fileType: item.fileType,
+              isFolderBundle: item.isFolderBundle,
+              bundleFileCount: item.bundleFileCount,
+              isResumeAttempt: true,
+            })
+          )
+        } catch {
+          // ignore
+        }
+        continue
+      }
+
+      // Brand new file: start from 0 immediately without waiting for any offset ACK
+      item.status = 'TRANSFERRING'
+      item.isResumeAttempt = false
+      item.isResumed = false
+      item.resumedFromOffset = 0
+      activeSendingStreamsRef.current.add(item.fileId)
+      fileProgressRef.current.set(item.fileId, {
+        progress: item.progress || 0,
+        sent: 0,
+        status: 'TRANSFERRING',
+      })
+      const abortCtrl = new AbortController()
+      activeTransferAbortRef.current.set(item.fileId, abortCtrl)
+      startFileStream(item, abortCtrl.signal)
+    }
+
+    if (toStart.length > 0) {
+      scheduleUiSync(true)
+    }
+  }, [getFileFingerprint, scheduleUiSync, startFileStream])
+
+  useEffect(() => {
+    processSendQueueRef.current = processSendQueue
+  }, [processSendQueue])
+
+  // ── 1500ms Active Auto-Resume Watchdog (Zero-Touch Append / Anti-Drop) ────
+  useEffect(() => {
+    const watchdogInterval = setInterval(() => {
+      if (isExplicitDisconnectRef.current || !roomIdRef.current) return
+
+      const interruptedItems = outboundQueueRef.current.filter((item) => {
+        if (!item.file) return false
+        if (item.status === 'PAUSED' || item.status === 'COMPLETED') return false
+        if (inFlightTransfersRef.current.has(item.fileId)) return false
+        const prog = fileProgressRef.current.get(item.fileId)
+        const isFinished = prog?.status === 'COMPLETED' || (prog?.sent && prog.sent >= item.fileSize)
+        if (isFinished) return false
+        return item.status === 'INTERRUPTED' || (item.status === 'TRANSFERRING' && !activeSendingStreamsRef.current.has(item.fileId))
+      })
+
+      if (interruptedItems.length === 0) return
+
+      const dc = dcRef.current
+      const isDcOpen = dc && dc.readyState === 'open'
+      const isPcBroken = !pcRef.current || pcRef.current.iceConnectionState === 'disconnected' || pcRef.current.iceConnectionState === 'failed'
+
+      if (dc && isDcOpen && !isPcBroken) {
+        for (const item of interruptedItems) {
+          item.isResumeAttempt = true
+          const fingerprint = item.fingerprint || getFileFingerprint(item.file!)
+          try {
+            dc.send(
+              JSON.stringify({
+                type: 'FILE_META',
+                fileId: item.fileId,
+                fingerprint,
+                fileName: item.fileName,
+                fileSize: item.fileSize,
+                fileType: item.fileType,
+                isFolderBundle: item.isFolderBundle,
+                bundleFileCount: item.bundleFileCount,
+                isResumeAttempt: true,
+              })
+            )
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        const now = Date.now()
+        if (now - lastRejoinTimestampRef.current >= 1500) {
+          lastRejoinTimestampRef.current = now
+          if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && roomIdRef.current) {
+            try {
+              wsRef.current.send(
+                JSON.stringify({
+                  type: 'REJOIN_ROOM',
+                  roomId: roomIdRef.current,
+                  role: roleRef.current,
+                })
+              )
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }, 1500)
+
+    return () => clearInterval(watchdogInterval)
+  }, [getFileFingerprint])
 
   // ─────────────────────────────────────────────────────────────────────────
   //  DataChannel setup (shared for both roles)
@@ -922,38 +1476,56 @@ export default function App() {
     (dc: RTCDataChannel) => {
       dcRef.current = dc
       dc.binaryType = 'arraybuffer'
+      dc.bufferedAmountLowThreshold = BUFFER_LOW
 
       dc.onopen = () => {
+        if (dcRef.current !== dc) return
         setIsQrModalOpen(false)
         setPhase('CONNECTED')
         phaseRef.current = 'CONNECTED'
         setIsNetworkInterrupted(false)
         isNetworkInterruptedRef.current = false
+        transferEpochRef.current++
 
-        // ── Wave 2 Zero-Touch Auto-Resume Trigger for Transmitter ──────────
-        if (roleRef.current === 'TRANSMITTER') {
-          const interrupted = outboundQueueRef.current.find(
-            (q) => q.status === 'INTERRUPTED' || q.status === 'TRANSFERRING'
-          )
-          if (interrupted && interrupted.file) {
-            const fingerprint = interrupted.fingerprint || getFileFingerprint(interrupted.file)
-            dc.send(JSON.stringify({
-              type: 'FILE_META',
-              fileId: interrupted.fileId,
-              fingerprint,
-              fileName: interrupted.fileName,
-              fileSize: interrupted.fileSize,
-              fileType: interrupted.fileType,
-              isFolderBundle: interrupted.isFolderBundle,
-              bundleFileCount: interrupted.bundleFileCount,
-            }))
-          } else {
-            processSendQueue()
+        // Clear any old in-flight streams and reset active stream tracking
+        // Clear any old in-flight streams and reset active stream tracking
+        activeTransferAbortRef.current.forEach((ctrl) => ctrl.abort())
+        activeTransferAbortRef.current.clear()
+        activeSendingStreamsRef.current.clear()
+        inFlightTransfersRef.current.clear()
+
+        // Zero-Touch Resume Handshake: strictly for genuinely INTERRUPTED / PAUSED files
+        const interruptedFiles = outboundQueueRef.current.filter(
+          (item) => item.status === 'INTERRUPTED' && item.file
+        )
+        for (const item of interruptedFiles) {
+          item.isResumeAttempt = true
+          const fingerprint = item.fingerprint || getFileFingerprint(item.file!)
+          try {
+            dc.send(
+              JSON.stringify({
+                type: 'FILE_META',
+                fileId: item.fileId,
+                fingerprint,
+                fileName: item.fileName,
+                fileSize: item.fileSize,
+                fileType: item.fileType,
+                isFolderBundle: item.isFolderBundle,
+                bundleFileCount: item.bundleFileCount,
+                isResumeAttempt: true,
+              })
+            )
+          } catch {
+            // ignore
           }
         }
+
+        // Process queue: fresh files start immediately from 0; interrupted files await FILE_OFFSET_ACK
+        processSendQueue()
       }
 
       dc.onclose = () => {
+        if (dcRef.current !== dc) return
         if (isExplicitDisconnectRef.current) {
           fullReset()
           return
@@ -964,6 +1536,7 @@ export default function App() {
       }
 
       dc.onerror = () => {
+        if (dcRef.current !== dc) return
         if (isExplicitDisconnectRef.current) {
           fullReset({ key: 'dcError' })
           return
@@ -973,348 +1546,77 @@ export default function App() {
         }
       }
 
-      dc.onmessage = (ev) => {
-        // ── Binary chunk ────────────────────────────────────────────────
-        if (ev.data instanceof ArrayBuffer) {
-          if (!inboundMetaRef.current) return
-          // Incremental CRC32 update on inbound chunk (zero extra RAM overhead)
-          inboundCrcRef.current = updateCrc32(inboundCrcRef.current, new Uint8Array(ev.data))
-          inboundChunksRef.current.push(ev.data)
-          inboundReceivedRef.current += ev.data.byteLength
-          const meta = inboundMetaRef.current
+      // ── Fast Synchronous Binary Dispatch (Zero Promise Lag & Anti-CPU Freeze) ──
+      const processBinaryChunk = (data: ArrayBuffer) => {
+        const decoded = decodeMultiplexedChunk(data)
+        if (!decoded) return
+        const { transferId, payload } = decoded
 
-          // Store in partialReceiverBuffersRef for auto-resume
-          if (meta.fingerprint) {
-            partialReceiverBuffersRef.current.set(meta.fingerprint, {
-              chunks: inboundChunksRef.current,
-              receivedBytes: inboundReceivedRef.current,
-              crcState: inboundCrcRef.current,
-              totalBytes: meta.fileSize,
-              fileName: meta.fileName,
-              fileType: meta.fileType,
-              transferId: meta.fileId,
-              isFolderBundle: meta.isFolderBundle,
-              bundleFileCount: meta.bundleFileCount,
+        const stream = receiverStreamsRef.current.get(transferId)
+        if (!stream) return
+
+        // Incremental CRC32 update on inbound payload chunk
+        stream.crcState = updateCrc32(stream.crcState, payload)
+        stream.chunks.push(payload)
+        stream.receivedBytes += payload.byteLength
+
+        // Retain in partialReceiverBuffersRef for instant auto-resume (in-place mutation, 0 GC churn)
+        if (stream.fingerprint) {
+          const saved = partialReceiverBuffersRef.current.get(stream.fingerprint)
+          if (saved) {
+            saved.receivedBytes = stream.receivedBytes
+            saved.crcState = stream.crcState
+          } else {
+            partialReceiverBuffersRef.current.set(stream.fingerprint, {
+              chunks: stream.chunks,
+              receivedBytes: stream.receivedBytes,
+              crcState: stream.crcState,
+              totalBytes: stream.fileSize,
+              fileName: stream.fileName,
+              fileType: stream.fileType,
+              transferId: stream.fileId,
+              isFolderBundle: stream.isFolderBundle,
+              bundleFileCount: stream.bundleFileCount,
             })
           }
+        }
 
-          const progress = Math.min(
-            100,
-            Math.round((inboundReceivedRef.current / meta.fileSize) * 100)
-          )
+        const progress = Math.min(100, Math.round((stream.receivedBytes / stream.fileSize) * 100))
+        fileProgressRef.current.set(stream.fileId, {
+          progress,
+          sent: stream.receivedBytes,
+          status: 'TRANSFERRING',
+        })
 
-          const now = performance.now()
-          // Throttled UI update for inbound transfer
-          if (now - lastInboundUpdateRef.current >= THROTTLE_INTERVAL_MS) {
-            lastInboundUpdateRef.current = now
-            setFileQueue((prev) =>
-              prev.map((q) =>
-                q.fileId === meta.fileId ? { ...q, progress, status: 'TRANSFERRING' } : q
-              )
-            )
-          }
+        scheduleUiSync(false)
+      }
+
+      dc.onmessage = (ev) => {
+        const rawData = ev.data
+
+        // FAST-PATH 1: Synchronous binary packet processing (Zero-Latency, Zero-Queue)
+        if (rawData instanceof ArrayBuffer) {
+          processBinaryChunk(rawData)
           return
         }
 
-        // ── JSON control messages ───────────────────────────────────────
-        if (typeof ev.data !== 'string') return
+        if (typeof Blob !== 'undefined' && rawData instanceof Blob) {
+          rawData.arrayBuffer().then(processBinaryChunk)
+          return
+        }
+
+        if (typeof rawData !== 'string') return
+
         let msg: Record<string, unknown>
-        try { msg = JSON.parse(ev.data) } catch { return }
+        try {
+          msg = JSON.parse(rawData)
+        } catch {
+          return
+        }
 
         const { type } = msg as { type: string }
 
-        // ── PEER_ABORT: instant disconnect signal from remote peer
-        if (type === 'PEER_ABORT') {
-          fullReset({ key: 'peerDisconnected' })
-          return
-        }
-
-        // ── QUEUE_ANNOUNCEMENT: pre-populate inbound queue with QUEUED status
-        if (type === 'QUEUE_ANNOUNCEMENT') {
-          const { files } = msg as {
-            files: Array<{
-              fileId: string
-              fileName: string
-              fileSize: number
-              fileType: string
-              isFolderBundle?: boolean
-              bundleFileCount?: number
-            }>
-          }
-          setFileQueue((prev) => {
-            const existingIds = new Set(prev.map((q) => q.fileId))
-            const newItems: FileQueueItem[] = files
-              .filter((f) => !existingIds.has(f.fileId))
-              .map((f) => ({
-                fileId: f.fileId,
-                fileName: f.fileName,
-                fileSize: f.fileSize,
-                fileType: f.fileType,
-                progress: 0,
-                status: 'QUEUED',
-                direction: 'INBOUND',
-                isFolderBundle: f.isFolderBundle,
-                bundleFileCount: f.bundleFileCount,
-              }))
-            return [...prev, ...newItems]
-          })
-          return
-        }
-
-        if (type === 'FILE_START') {
-          const { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount } = msg as {
-            fileId: string
-            fingerprint?: string
-            fileName: string
-            fileSize: number
-            fileType: string
-            isFolderBundle?: boolean
-            bundleFileCount?: number
-          }
-          inboundChunksRef.current = []
-          inboundReceivedRef.current = 0
-          inboundCrcRef.current = createCrc32State()
-          inboundMetaRef.current = { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount }
-          lastInboundUpdateRef.current = 0
-
-          if (fingerprint) {
-            partialReceiverBuffersRef.current.delete(fingerprint)
-          }
-
-          // Update existing QUEUED item to TRANSFERRING, or add if not announced
-          setFileQueue((prev) => {
-            const exists = prev.find((q) => q.fileId === fileId)
-            if (exists) {
-              return prev.map((q) =>
-                q.fileId === fileId ? { ...q, progress: 0, status: 'TRANSFERRING', isFolderBundle, bundleFileCount } : q
-              )
-            }
-            return [
-              ...prev,
-              { fileId, fileName, fileSize, fileType, progress: 0, status: 'TRANSFERRING', direction: 'INBOUND', isFolderBundle, bundleFileCount, fingerprint },
-            ]
-          })
-          return
-        }
-
-        if (type === 'FILE_RESUME') {
-          const { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount, offsetBytes } = msg as {
-            fileId: string
-            fingerprint?: string
-            fileName: string
-            fileSize: number
-            fileType: string
-            isFolderBundle?: boolean
-            bundleFileCount?: number
-            offsetBytes: number
-          }
-          const saved = fingerprint ? partialReceiverBuffersRef.current.get(fingerprint) : null
-          if (saved) {
-            inboundChunksRef.current = saved.chunks
-            inboundReceivedRef.current = saved.receivedBytes
-            inboundCrcRef.current = saved.crcState
-          } else {
-            inboundChunksRef.current = []
-            inboundReceivedRef.current = 0
-            inboundCrcRef.current = createCrc32State()
-          }
-          inboundMetaRef.current = { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount }
-          lastInboundUpdateRef.current = 0
-
-          const progress = Math.min(100, Math.round(((offsetBytes || 0) / fileSize) * 100))
-
-          setFileQueue((prev) => {
-            const exists = prev.find((q) => q.fileId === fileId)
-            if (exists) {
-              return prev.map((q) =>
-                q.fileId === fileId ? {
-                  ...q,
-                  progress,
-                  status: 'TRANSFERRING',
-                  isResumed: (offsetBytes || 0) > 0,
-                  resumedFromOffset: offsetBytes,
-                  isFolderBundle,
-                  bundleFileCount,
-                } : q
-              )
-            }
-            return [
-              ...prev,
-              { fileId, fileName, fileSize, fileType, progress, status: 'TRANSFERRING', direction: 'INBOUND', isResumed: (offsetBytes || 0) > 0, resumedFromOffset: offsetBytes, isFolderBundle, bundleFileCount, fingerprint },
-            ]
-          })
-          return
-        }
-
-        if (type === 'FILE_META') {
-          const { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount } = msg as {
-            fileId: string
-            fingerprint: string
-            fileName: string
-            fileSize: number
-            fileType: string
-            isFolderBundle?: boolean
-            bundleFileCount?: number
-          }
-          const saved = partialReceiverBuffersRef.current.get(fingerprint)
-          const offsetBytes = (saved && saved.receivedBytes > 0 && saved.receivedBytes < fileSize)
-            ? saved.receivedBytes
-            : 0
-
-          if (saved && offsetBytes > 0) {
-            inboundChunksRef.current = saved.chunks
-            inboundReceivedRef.current = saved.receivedBytes
-            inboundCrcRef.current = saved.crcState
-            inboundMetaRef.current = { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount }
-          }
-
-          if (dcRef.current && dcRef.current.readyState === 'open') {
-            dcRef.current.send(JSON.stringify({
-              type: 'FILE_OFFSET_ACK',
-              fileId,
-              fingerprint,
-              offsetBytes,
-            }))
-          }
-          return
-        }
-
-        if (type === 'FILE_OFFSET_ACK') {
-          const { fileId, offsetBytes } = msg as { fileId: string; fingerprint: string; offsetBytes: number }
-          const item = outboundQueueRef.current.find((q) => q.fileId === fileId)
-          if (item) {
-            item.resumedFromOffset = offsetBytes
-            item.isResumed = offsetBytes > 0
-            item.status = 'TRANSFERRING'
-          }
-          setFileQueue((prev) =>
-            prev.map((q) =>
-              q.fileId === fileId
-                ? {
-                    ...q,
-                    status: 'TRANSFERRING',
-                    isResumed: offsetBytes > 0,
-                    resumedFromOffset: offsetBytes,
-                    progress: Math.round((offsetBytes / q.fileSize) * 100),
-                  }
-                : q
-            )
-          )
-          processSendQueue()
-          return
-        }
-
-        if (type === 'FILE_PAUSE') {
-          const { fileId } = msg as { fileId: string }
-          pausedFileIdsRef.current.add(fileId)
-          setFileQueue((prev) =>
-            prev.map((q) => (q.fileId === fileId ? { ...q, status: 'PAUSED' } : q))
-          )
-          return
-        }
-
-        if (type === 'FILE_RESUME_REQUEST') {
-          const { fileId } = msg as { fileId: string }
-          pausedFileIdsRef.current.delete(fileId)
-          if (roleRef.current === 'TRANSMITTER') {
-            const item = outboundQueueRef.current.find((q) => q.fileId === fileId)
-            if (item && item.file && dcRef.current && dcRef.current.readyState === 'open') {
-              const fingerprint = item.fingerprint || getFileFingerprint(item.file)
-              dcRef.current.send(JSON.stringify({
-                type: 'FILE_META',
-                fileId: item.fileId,
-                fingerprint,
-                fileName: item.fileName,
-                fileSize: item.fileSize,
-                fileType: item.fileType,
-                isFolderBundle: item.isFolderBundle,
-                bundleFileCount: item.bundleFileCount,
-              }))
-            }
-          }
-          return
-        }
-
-        if (type === 'FILE_END') {
-          const { fileId, expectedHash, totalBytes } = msg as {
-            fileId: string; expectedHash?: string; totalBytes?: number
-          }
-          const meta = inboundMetaRef.current
-          if (!meta || meta.fileId !== fileId) return
-
-          const computedHash = finalizeCrc32(inboundCrcRef.current)
-          const blob = new Blob(inboundChunksRef.current, { type: meta.fileType || 'application/octet-stream' })
-
-          const hashMatches = !expectedHash || computedHash === expectedHash
-          const sizeMatches = typeof totalBytes === 'undefined' || inboundReceivedRef.current === totalBytes
-          const isIntegrityOk = hashMatches && sizeMatches
-          const isDangerous = isPotentiallyDangerousFile(meta.fileName)
-
-          if (isIntegrityOk && !isDangerous) {
-            // KONDISI 1 — 100% Cocok & Ekstensi Aman -> Langsung Auto-Download
-            const url = URL.createObjectURL(blob)
-            const a = document.createElement('a')
-            a.href = url
-            a.download = meta.fileName
-            a.click()
-            URL.revokeObjectURL(url)
-
-            setFileQueue((prev) =>
-              prev.map((q) =>
-                q.fileId === meta.fileId
-                  ? { ...q, progress: 100, status: 'COMPLETED', crc32: computedHash }
-                  : q
-              )
-            )
-          } else if (isIntegrityOk && isDangerous) {
-            // KONDISI 2 — Cocok 100% TAPI Ekstensi Berbahaya -> Tahan di Karantina
-            quarantinedBlobsRef.current.set(meta.fileId, { blob, fileName: meta.fileName })
-            setFileQueue((prev) =>
-              prev.map((q) =>
-                q.fileId === meta.fileId
-                  ? {
-                      ...q,
-                      progress: 100,
-                      status: 'QUARANTINED',
-                      quarantineReason: 'DANGEROUS_FILE',
-                      crc32: computedHash,
-                      expectedCrc32: expectedHash,
-                    }
-                  : q
-              )
-            )
-          } else {
-            // KONDISI 3 — Tidak Cocok / Mutasi Biner -> Tahan di Karantina (Alert Mismatch)
-            quarantinedBlobsRef.current.set(meta.fileId, { blob, fileName: meta.fileName })
-            setFileQueue((prev) =>
-              prev.map((q) =>
-                q.fileId === meta.fileId
-                  ? {
-                      ...q,
-                      progress: 100,
-                      status: 'QUARANTINED',
-                      quarantineReason: 'INTEGRITY_MISMATCH',
-                      crc32: computedHash,
-                      expectedCrc32: expectedHash,
-                    }
-                  : q
-              )
-            )
-          }
-
-          // Clean up partial buffer from retention map upon completion
-          if (meta.fingerprint) {
-            partialReceiverBuffersRef.current.delete(meta.fingerprint)
-          }
-
-          // Free inbound chunks array from RAM
-          inboundChunksRef.current = []
-          inboundMetaRef.current = null
-          inboundReceivedRef.current = 0
-          lastInboundUpdateRef.current = 0
-          return
-        }
-
+        // FAST-PATH 2: Instant Chat & Secret Beam Dispatch (Bypasses File Transfer Queue)
         if (type === 'CHAT_MSG') {
           const { id, text, timestamp } = msg as { id: string; text: string; timestamp: number }
           setChatMessages((prev) => [...prev, { id, sender: 'PEER', text, timestamp, type: 'STANDARD' }])
@@ -1337,9 +1639,586 @@ export default function App() {
           )
           return
         }
+
+        // PEER_ABORT: instant disconnect signal from remote peer
+        if (type === 'PEER_ABORT') {
+          fullReset({ key: 'peerDisconnected' })
+          return
+        }
+
+        // SLOW-PATH 3: Sequential File Control Messages (Ordered State Transitions)
+        messageQueueRef.current = messageQueueRef.current
+          .then(async () => {
+
+            // QUEUE_ANNOUNCEMENT: pre-populate inbound queue with QUEUED status
+            if (type === 'QUEUE_ANNOUNCEMENT') {
+              const { files } = msg as {
+                files: Array<{
+                  fileId: string
+                  fileName: string
+                  fileSize: number
+                  fileType: string
+                  isFolderBundle?: boolean
+                  bundleFileCount?: number
+                  fingerprint?: string
+                }>
+              }
+              setFileQueue((prev) => {
+                const existingIds = new Set(prev.map((q) => q.fileId))
+                const newItems: FileQueueItem[] = files
+                  .filter((f) => !existingIds.has(f.fileId))
+                  .map((f) => ({
+                    fileId: f.fileId,
+                    fileName: f.fileName,
+                    fileSize: f.fileSize,
+                    fileType: f.fileType,
+                    progress: 0,
+                    status: 'QUEUED',
+                    direction: 'INBOUND',
+                    isFolderBundle: f.isFolderBundle,
+                    bundleFileCount: f.bundleFileCount,
+                    fingerprint: f.fingerprint,
+                  }))
+                return [...prev, ...newItems]
+              })
+              return
+            }
+
+            if (type === 'FILE_START') {
+              const { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount } = msg as {
+                fileId: string
+                fingerprint?: string
+                fileName: string
+                fileSize: number
+                fileType: string
+                isFolderBundle?: boolean
+                bundleFileCount?: number
+              }
+
+              receiverStreamsRef.current.set(fileId, {
+                fileId,
+                fingerprint,
+                fileName,
+                fileSize,
+                fileType,
+                isFolderBundle,
+                bundleFileCount,
+                chunks: [],
+                receivedBytes: 0,
+                crcState: createCrc32State(),
+              })
+
+              if (fingerprint) {
+                partialReceiverBuffersRef.current.delete(fingerprint)
+              }
+
+              fileProgressRef.current.set(fileId, { progress: 0, sent: 0, status: 'TRANSFERRING' })
+
+              setFileQueue((prev) => {
+                const exists = prev.find((q) => q.fileId === fileId)
+                if (exists) {
+                  return prev.map((q) =>
+                    q.fileId === fileId ? { ...q, progress: 0, status: 'TRANSFERRING', isFolderBundle, bundleFileCount } : q
+                  )
+                }
+                return [
+                  ...prev,
+                  { fileId, fileName, fileSize, fileType, progress: 0, status: 'TRANSFERRING', direction: 'INBOUND', isFolderBundle, bundleFileCount, fingerprint },
+                ]
+              })
+              return
+            }
+
+            if (type === 'FILE_RESUME') {
+              const { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount, offsetBytes } = msg as {
+                fileId: string
+                fingerprint?: string
+                fileName: string
+                fileSize: number
+                fileType: string
+                isFolderBundle?: boolean
+                bundleFileCount?: number
+                offsetBytes: number
+              }
+              const saved = fingerprint ? partialReceiverBuffersRef.current.get(fingerprint) : null
+              let initChunks: Uint8Array[] = []
+              let initReceived = 0
+              let initCrc = createCrc32State()
+
+              if (saved && saved.receivedBytes === offsetBytes && offsetBytes > 0) {
+                initChunks = [...saved.chunks]
+                initReceived = saved.receivedBytes
+                initCrc = saved.crcState
+              } else if (offsetBytes === 0) {
+                if (fingerprint) {
+                  partialReceiverBuffersRef.current.delete(fingerprint)
+                }
+              } else if (saved && saved.receivedBytes > 0) {
+                // Strict offset alignment: prevent missing gap or duplicate bytes
+                if (dcRef.current && dcRef.current.readyState === 'open') {
+                  try {
+                    dcRef.current.send(JSON.stringify({
+                      type: 'FILE_OFFSET_ACK',
+                      fileId,
+                      fingerprint: fingerprint || '',
+                      offsetBytes: saved.receivedBytes,
+                      receiverCrcState: saved.crcState,
+                    }))
+                  } catch {
+                    // ignore
+                  }
+                }
+                initChunks = [...saved.chunks]
+                initReceived = saved.receivedBytes
+                initCrc = saved.crcState
+              }
+
+              receiverStreamsRef.current.set(fileId, {
+                fileId,
+                fingerprint,
+                fileName,
+                fileSize,
+                fileType,
+                isFolderBundle,
+                bundleFileCount,
+                chunks: initChunks,
+                receivedBytes: initReceived,
+                crcState: initCrc,
+              })
+
+              const progress = Math.min(100, Math.round(((offsetBytes || 0) / fileSize) * 100))
+              fileProgressRef.current.set(fileId, {
+                progress,
+                sent: offsetBytes || 0,
+                status: 'TRANSFERRING',
+              })
+
+              setFileQueue((prev) => {
+                const exists = prev.find((q) => q.fileId === fileId)
+                if (exists) {
+                  return prev.map((q) =>
+                    q.fileId === fileId ? {
+                      ...q,
+                      progress,
+                      status: 'TRANSFERRING',
+                      isResumed: (offsetBytes || 0) > 0,
+                      resumedFromOffset: offsetBytes,
+                      isFolderBundle,
+                      bundleFileCount,
+                    } : q
+                  )
+                }
+                return [
+                  ...prev,
+                  { fileId, fileName, fileSize, fileType, progress, status: 'TRANSFERRING', direction: 'INBOUND', isResumed: (offsetBytes || 0) > 0, resumedFromOffset: offsetBytes, isFolderBundle, bundleFileCount, fingerprint },
+                ]
+              })
+              return
+            }
+
+            if (type === 'FILE_META') {
+              const { fileId, fingerprint, fileName, fileSize, fileType, isFolderBundle, bundleFileCount, isResumeAttempt } = msg as {
+                fileId: string
+                fingerprint: string
+                fileName: string
+                fileSize: number
+                fileType: string
+                isFolderBundle?: boolean
+                bundleFileCount?: number
+                isResumeAttempt?: boolean
+              }
+              const saved = partialReceiverBuffersRef.current.get(fingerprint)
+              const offsetBytes = (saved && saved.receivedBytes > 0 && saved.receivedBytes < fileSize)
+                ? saved.receivedBytes
+                : 0
+              const receiverCrcState = (saved && offsetBytes > 0) ? saved.crcState : 0
+
+              if (saved && offsetBytes > 0) {
+                receiverStreamsRef.current.set(fileId, {
+                  fileId,
+                  fingerprint,
+                  fileName,
+                  fileSize,
+                  fileType,
+                  isFolderBundle,
+                  bundleFileCount,
+                  chunks: [...saved.chunks],
+                  receivedBytes: saved.receivedBytes,
+                  crcState: saved.crcState,
+                })
+              } else {
+                receiverStreamsRef.current.set(fileId, {
+                  fileId,
+                  fingerprint,
+                  fileName,
+                  fileSize,
+                  fileType,
+                  isFolderBundle,
+                  bundleFileCount,
+                  chunks: [],
+                  receivedBytes: 0,
+                  crcState: createCrc32State(),
+                })
+              }
+
+              // Send FILE_OFFSET_ACK if sender was explicitly attempting resume OR if receiver already has partial bytes
+              if ((isResumeAttempt || offsetBytes > 0) && dcRef.current && dcRef.current.readyState === 'open') {
+                dcRef.current.send(JSON.stringify({
+                  type: 'FILE_OFFSET_ACK',
+                  fileId,
+                  fingerprint,
+                  offsetBytes,
+                  receiverCrcState,
+                }))
+              }
+
+              const progress = Math.min(100, Math.round(((offsetBytes || 0) / fileSize) * 100))
+              fileProgressRef.current.set(fileId, {
+                progress,
+                sent: offsetBytes,
+                status: 'TRANSFERRING',
+              })
+
+              setFileQueue((prev) => {
+                const exists = prev.find((q) => q.fileId === fileId)
+                if (exists) {
+                  return prev.map((q) =>
+                    q.fileId === fileId
+                      ? {
+                          ...q,
+                          progress,
+                          status: 'TRANSFERRING',
+                          isResumed: isResumeAttempt === true && offsetBytes > 0,
+                          resumedFromOffset: offsetBytes,
+                          isFolderBundle,
+                          bundleFileCount,
+                        }
+                      : q
+                  )
+                }
+                return [
+                  ...prev,
+                  {
+                    fileId,
+                    fileName,
+                    fileSize,
+                    fileType,
+                    progress,
+                    status: 'TRANSFERRING',
+                    direction: 'INBOUND',
+                    isResumed: isResumeAttempt === true && offsetBytes > 0,
+                    resumedFromOffset: offsetBytes,
+                    isFolderBundle,
+                    bundleFileCount,
+                    fingerprint,
+                  },
+                ]
+              })
+              return
+            }
+
+            if (type === 'FILE_OFFSET_ACK') {
+              const { fileId, offsetBytes, receiverCrcState } = msg as {
+                fileId: string
+                fingerprint: string
+                offsetBytes: number
+                receiverCrcState?: number
+              }
+              const item = outboundQueueRef.current.find((q) => q.fileId === fileId)
+              // STRICT GUARD: only accept offset ACK if this file was attempting resume and isn't already streaming!
+              if (!item || !item.file || !item.isResumeAttempt || inFlightTransfersRef.current.has(fileId)) {
+                return
+              }
+
+              item.isResumeAttempt = false // Guard consumed
+              item.resumedFromOffset = offsetBytes
+              item.isResumed = offsetBytes > 0
+
+              // Store receiver CRC state in sender checkpoints map so startFileStream picks it up directly (< 1ms)
+              if (typeof receiverCrcState === 'number' && offsetBytes > 0) {
+                let checkpointMap = senderCheckpointsRef.current.get(fileId)
+                if (!checkpointMap) {
+                  checkpointMap = new Map<number, number>()
+                  senderCheckpointsRef.current.set(fileId, checkpointMap)
+                }
+                checkpointMap.set(offsetBytes, receiverCrcState)
+              }
+
+              const progress = Math.min(99, Math.round((offsetBytes / item.fileSize) * 100))
+              fileProgressRef.current.set(fileId, {
+                progress,
+                sent: offsetBytes,
+                status: 'TRANSFERRING',
+              })
+
+              // Instant Auto-Resume: If stream is not already active, launch it immediately
+              if (!activeSendingStreamsRef.current.has(fileId)) {
+                if (activeSendingStreamsRef.current.size < MAX_CONCURRENT_STREAMS) {
+                  item.status = 'TRANSFERRING'
+                  activeSendingStreamsRef.current.add(fileId)
+                  const abortCtrl = new AbortController()
+                  activeTransferAbortRef.current.set(fileId, abortCtrl)
+                  startFileStream(item, abortCtrl.signal)
+                } else {
+                  item.status = 'INTERRUPTED'
+                }
+              }
+              scheduleUiSync(true)
+              processSendQueueRef.current?.()
+              return
+            }
+
+            // Both FILE_END and FILE_EOF supported seamlessly
+            if (type === 'FILE_END' || type === 'FILE_EOF') {
+              const { fileId, expectedHash, totalBytes } = msg as {
+                fileId: string; expectedHash?: string; totalBytes?: number
+              }
+              const stream = receiverStreamsRef.current.get(fileId)
+              if (!stream) return
+
+              // PENTING: Jika Penerima menerima FILE_END padahal receivedBytes < totalBytes (file belum 100% lengkap karena gangguan jaringan),
+              // DILARANG KERAS menandai file sebagai HASH_MISMATCH! Sebaliknya, pertahankan status INTERRUPTED dan langsung kirim balik
+              // { type: 'FILE_OFFSET_ACK', fileId, fingerprint, offsetBytes: receivedBytes, receiverCrcState: stream.crcState }
+              const expectedTotal = typeof totalBytes !== 'undefined' ? totalBytes : stream.fileSize
+              if (stream.receivedBytes < expectedTotal) {
+                if (stream.fingerprint) {
+                  partialReceiverBuffersRef.current.set(stream.fingerprint, {
+                    chunks: stream.chunks,
+                    receivedBytes: stream.receivedBytes,
+                    crcState: stream.crcState,
+                    totalBytes: expectedTotal,
+                    fileName: stream.fileName,
+                    fileType: stream.fileType,
+                    transferId: stream.fileId,
+                    isFolderBundle: stream.isFolderBundle,
+                    bundleFileCount: stream.bundleFileCount,
+                  })
+                }
+                const partialProg = Math.min(99, Math.round((stream.receivedBytes / expectedTotal) * 100))
+                fileProgressRef.current.set(fileId, {
+                  progress: partialProg,
+                  sent: stream.receivedBytes,
+                  status: 'INTERRUPTED',
+                })
+                setFileQueue((prev) =>
+                  prev.map((q) =>
+                    q.fileId === fileId
+                      ? {
+                          ...q,
+                          progress: partialProg,
+                          status: 'INTERRUPTED',
+                          receivedBytes: stream.receivedBytes,
+                          totalBytes: expectedTotal,
+                        }
+                      : q
+                  )
+                )
+                scheduleUiSync(true)
+
+                if (dcRef.current && dcRef.current.readyState === 'open') {
+                  try {
+                    dcRef.current.send(JSON.stringify({
+                      type: 'FILE_OFFSET_ACK',
+                      fileId,
+                      fingerprint: stream.fingerprint || '',
+                      offsetBytes: stream.receivedBytes,
+                      receiverCrcState: stream.crcState,
+                    }))
+                  } catch {
+                    // ignore
+                  }
+                }
+                return
+              }
+
+              const computedHash = finalizeCrc32(stream.crcState)
+              const blob = new Blob(stream.chunks as BlobPart[], { type: stream.fileType || 'application/octet-stream' })
+
+              const hashMatches = !expectedHash || computedHash === expectedHash
+              const sizeMatches = stream.receivedBytes === expectedTotal
+              const isIntegrityOk = hashMatches && sizeMatches
+              const isDangerous = isPotentiallyDangerousFile(stream.fileName)
+
+              if (isIntegrityOk && !isDangerous) {
+                // KONDISI 1 — 100% Cocok & Ekstensi Aman -> Langsung Auto-Download
+                triggerDownload(blob, stream.fileName)
+
+                fileProgressRef.current.set(fileId, { progress: 100, sent: stream.fileSize, status: 'COMPLETED' })
+                setFileQueue((prev) =>
+                  prev.map((q) =>
+                    q.fileId === stream.fileId
+                      ? {
+                          ...q,
+                          progress: 100,
+                          status: 'COMPLETED',
+                          crc32: computedHash,
+                          expectedCrc32: expectedHash,
+                          quarantineReason: undefined,
+                          receivedBytes: stream.receivedBytes,
+                          totalBytes: typeof totalBytes !== 'undefined' ? totalBytes : stream.fileSize,
+                        }
+                      : q
+                  )
+                )
+              } else if (isIntegrityOk && isDangerous) {
+                // KONDISI 2 — Cocok 100% TAPI Ekstensi Berbahaya -> Tahan di Karantina (Dual-key indexing)
+                const entry: QuarantinedBlobItem = {
+                  blob,
+                  fileName: stream.fileName,
+                  fileId: stream.fileId,
+                  fingerprint: stream.fingerprint,
+                }
+                quarantinedBlobsRef.current.set(stream.fileId, entry)
+                if (stream.fingerprint) {
+                  quarantinedBlobsRef.current.set(stream.fingerprint, entry)
+                }
+                fileProgressRef.current.set(fileId, { progress: 100, sent: stream.fileSize, status: 'QUARANTINED' })
+                setFileQueue((prev) =>
+                  prev.map((q) =>
+                    q.fileId === stream.fileId
+                      ? {
+                          ...q,
+                          progress: 100,
+                          status: 'QUARANTINED',
+                          quarantineReason: 'DANGEROUS_FILE',
+                          crc32: computedHash,
+                          expectedCrc32: expectedHash,
+                          receivedBytes: stream.receivedBytes,
+                          totalBytes: typeof totalBytes !== 'undefined' ? totalBytes : stream.fileSize,
+                        }
+                      : q
+                  )
+                )
+              } else {
+                // KONDISI 3 — Tidak Cocok / Mutasi Biner -> Tahan di Karantina (Dual-key indexing)
+                const entry: QuarantinedBlobItem = {
+                  blob,
+                  fileName: stream.fileName,
+                  fileId: stream.fileId,
+                  fingerprint: stream.fingerprint,
+                }
+                quarantinedBlobsRef.current.set(stream.fileId, entry)
+                if (stream.fingerprint) {
+                  quarantinedBlobsRef.current.set(stream.fingerprint, entry)
+                }
+                fileProgressRef.current.set(fileId, { progress: 100, sent: stream.fileSize, status: 'QUARANTINED' })
+                setFileQueue((prev) =>
+                  prev.map((q) =>
+                    q.fileId === stream.fileId
+                      ? {
+                          ...q,
+                          progress: 100,
+                          status: 'QUARANTINED',
+                          quarantineReason: 'INTEGRITY_MISMATCH',
+                          crc32: computedHash,
+                          expectedCrc32: expectedHash,
+                          receivedBytes: stream.receivedBytes,
+                          totalBytes: typeof totalBytes !== 'undefined' ? totalBytes : stream.fileSize,
+                        }
+                      : q
+                  )
+                )
+
+                // Transmit Integrity Alert to sender so sender displays full diagnostics and Retry button
+                if (dcRef.current && dcRef.current.readyState === 'open') {
+                  try {
+                    dcRef.current.send(
+                      JSON.stringify({
+                        type: 'FILE_INTEGRITY_ALERT',
+                        fileId,
+                        fingerprint: stream.fingerprint,
+                        expectedHash,
+                        computedHash,
+                        receivedBytes: stream.receivedBytes,
+                        totalBytes: typeof totalBytes !== 'undefined' ? totalBytes : stream.fileSize,
+                      })
+                    )
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+
+              // Clean up partial buffer and receiver stream
+              if (stream.fingerprint) {
+                partialReceiverBuffersRef.current.delete(stream.fingerprint)
+              }
+              receiverStreamsRef.current.delete(fileId)
+              scheduleUiSync(true)
+              return
+            }
+
+            if (type === 'FILE_INTEGRITY_ALERT') {
+              const { fileId, expectedHash, computedHash, receivedBytes, totalBytes } = msg as {
+                fileId: string
+                expectedHash?: string
+                computedHash?: string
+                receivedBytes?: number
+                totalBytes?: number
+              }
+              setFileQueue((prev) =>
+                prev.map((q) =>
+                  q.fileId === fileId
+                    ? {
+                        ...q,
+                        status: 'FAILED',
+                        quarantineReason: 'INTEGRITY_MISMATCH',
+                        crc32: computedHash,
+                        expectedCrc32: expectedHash,
+                        receivedBytes,
+                        totalBytes,
+                      }
+                    : q
+                )
+              )
+              fileProgressRef.current.set(fileId, {
+                progress: totalBytes ? Math.min(100, Math.round(((receivedBytes || 0) / totalBytes) * 100)) : 100,
+                sent: receivedBytes || 0,
+                status: 'FAILED',
+              })
+              scheduleUiSync(true)
+              return
+            }
+
+            if (type === 'FILE_RESET') {
+              const { fileId, fingerprint } = msg as { fileId: string; fingerprint?: string }
+              receiverStreamsRef.current.delete(fileId)
+              if (fingerprint) {
+                partialReceiverBuffersRef.current.delete(fingerprint)
+                quarantinedBlobsRef.current.delete(fingerprint)
+              }
+              quarantinedBlobsRef.current.delete(fileId)
+              setFileQueue((prev) =>
+                prev.map((q) =>
+                  q.fileId === fileId
+                    ? {
+                        ...q,
+                        progress: 0,
+                        status: 'QUEUED',
+                        quarantineReason: undefined,
+                        crc32: undefined,
+                        expectedCrc32: undefined,
+                        receivedBytes: undefined,
+                        totalBytes: undefined,
+                        isResumed: false,
+                        resumedFromOffset: 0,
+                      }
+                    : q
+                )
+              )
+              fileProgressRef.current.set(fileId, { progress: 0, sent: 0, status: 'QUEUED' })
+              scheduleUiSync(true)
+              return
+            }
+
+
+          })
+          .catch((err) => {
+            console.error('[DC_ONMESSAGE] Error processing packet in sequential queue:', err)
+          })
       }
     },
-    [fullReset, getFileFingerprint, handleNetworkInterrupted, processSendQueue]
+    [fullReset, getFileFingerprint, handleNetworkInterrupted, processSendQueue, scheduleUiSync, startFileStream]
   )
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -1353,6 +2232,7 @@ export default function App() {
     pcRef.current = pc
 
     pc.onicecandidate = ({ candidate }) => {
+      if (pcRef.current !== pc) return
       if (candidate && wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({
           type: 'ICE_CANDIDATE',
@@ -1362,8 +2242,12 @@ export default function App() {
       }
     }
 
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+    const handleConnStateChange = () => {
+      // Guard against stale/closed PC instances
+      if (pcRef.current !== pc) return
+      const state = pc.connectionState
+      const iceState = pc.iceConnectionState
+      if (state === 'failed' || state === 'disconnected' || iceState === 'failed' || iceState === 'disconnected') {
         if (isExplicitDisconnectRef.current) {
           fullReset({ key: 'remotePeerConnClosed' })
           return
@@ -1371,11 +2255,14 @@ export default function App() {
         if (phaseRef.current === 'CONNECTED' || phaseRef.current === 'HANDSHAKE') {
           handleNetworkInterrupted()
         }
-      } else if (pc.connectionState === 'connected') {
+      } else if (state === 'connected' || iceState === 'connected' || iceState === 'completed') {
         setIsNetworkInterrupted(false)
         isNetworkInterruptedRef.current = false
       }
     }
+
+    pc.onconnectionstatechange = handleConnStateChange
+    pc.oniceconnectionstatechange = handleConnStateChange
 
     return pc
   }, [fullReset, handleNetworkInterrupted])
@@ -1403,6 +2290,7 @@ export default function App() {
       if (type === 'PEER_JOINED') {
         setPhase('HANDSHAKE')
         phaseRef.current = 'HANDSHAKE'
+        teardownWebRtc()
         if (roleRef.current === 'TRANSMITTER') {
           const pc = createPeerConnection()
           const dc = pc.createDataChannel('zer0pass-pipe', { ordered: true })
@@ -1427,12 +2315,15 @@ export default function App() {
         return
       }
 
-      // ── PEER_REJOINED (Wave 2 Auto-Renegotiate WebRTC) ─────────────────
+      // ── PEER_REJOINED (Wave 2 & Turbo: Auto-Renegotiate WebRTC) ────────
       if (type === 'PEER_REJOINED') {
         setIsNetworkInterrupted(false)
         isNetworkInterruptedRef.current = false
+        iceCandidatesQueueRef.current = [] // Clear stale ICE candidates from severed connection
+
+        teardownWebRtc()
+
         if (roleRef.current === 'TRANSMITTER') {
-          pcRef.current?.close()
           const pc = createPeerConnection()
           const dc = pc.createDataChannel('zer0pass-pipe', { ordered: true })
           setupDataChannel(dc)
@@ -1444,10 +2335,14 @@ export default function App() {
             sdp: pc.localDescription,
           }))
         } else if (roleRef.current === 'RECEIVER') {
-          pcRef.current?.close()
           const pc = createPeerConnection()
           pc.ondatachannel = ({ channel }) => { setupDataChannel(channel) }
         }
+        return
+      }
+
+      // ── PONG (Signaling Heartbeat Response) ────────────────────────────
+      if (type === 'PONG') {
         return
       }
 
@@ -1455,6 +2350,8 @@ export default function App() {
       if (type === 'REJOIN_SUCCESS') {
         setPhase('CONNECTED')
         phaseRef.current = 'CONNECTED'
+        setIsNetworkInterrupted(false)
+        isNetworkInterruptedRef.current = false
         return
       }
 
@@ -1516,10 +2413,7 @@ export default function App() {
           fullReset({ key: 'peerDisconnected' })
         } else {
           // Gracefully reset handshake state on room error
-          pcRef.current?.close()
-          pcRef.current = null
-          dcRef.current?.close()
-          dcRef.current = null
+          teardownWebRtc()
           roomIdRef.current = null
           pendingJoinRoomRef.current = null
           updateRole(null)
@@ -1539,11 +2433,11 @@ export default function App() {
         return
       }
     },
-    [createPeerConnection, setupDataChannel, drainIceCandidateQueue, fullReset, updateRole, handleNetworkInterrupted]
+    [createPeerConnection, setupDataChannel, drainIceCandidateQueue, fullReset, updateRole, handleNetworkInterrupted, teardownWebRtc]
   )
 
   // ─────────────────────────────────────────────────────────────────────────
-  //  WebSocket connection (auto-connect + auto-reconnect every 2.5s)
+  //  WebSocket connection (auto-connect, instant online recovery + 3s ping)
   // ─────────────────────────────────────────────────────────────────────────
 
   useEffect(() => {
@@ -1560,8 +2454,9 @@ export default function App() {
           if (!unmounted) {
             setSignalingOnline(true)
 
-            // Wave 2: Zero-touch auto-reconnect if returning from signal loss
+            // Wave 2 & Turbo: Instant zero-touch auto-reconnect if returning from signal loss
             if (roomIdRef.current && (phaseRef.current === 'CONNECTED' || isNetworkInterruptedRef.current) && !isExplicitDisconnectRef.current) {
+              lastRejoinTimestampRef.current = Date.now()
               ws.send(JSON.stringify({
                 type: 'REJOIN_ROOM',
                 roomId: roomIdRef.current,
@@ -1610,9 +2505,63 @@ export default function App() {
     connectWsRef.current = connect
     connect()
 
+    // ── Instant Network Recovery Sensor (0ms delay upon Wi-Fi/Data or Visibility Restore) ──
+    const triggerInstantReconnect = () => {
+      if (isExplicitDisconnectRef.current) return
+      if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED || wsRef.current.readyState === WebSocket.CLOSING) {
+        if (retryTimer) {
+          clearTimeout(retryTimer)
+          retryTimer = null
+        }
+        connect()
+      } else if (
+        wsRef.current.readyState === WebSocket.OPEN &&
+        roomIdRef.current &&
+        (phaseRef.current === 'CONNECTED' || isNetworkInterruptedRef.current)
+      ) {
+        const now = Date.now()
+        if (now - lastRejoinTimestampRef.current >= 1000) {
+          lastRejoinTimestampRef.current = now
+          wsRef.current.send(JSON.stringify({
+            type: 'REJOIN_ROOM',
+            roomId: roomIdRef.current,
+            role: roleRef.current,
+          }))
+        }
+      }
+    }
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerInstantReconnect()
+      }
+    }
+
+    window.addEventListener('online', triggerInstantReconnect)
+    document.addEventListener('visibilitychange', handleVisibility)
+
+    // ── 3-Second Application-Level Ping Heartbeat ──
+    const pingTimer = setInterval(() => {
+      if (unmounted) return
+      if (
+        wsRef.current?.readyState === WebSocket.OPEN &&
+        roomIdRef.current &&
+        (phaseRef.current === 'CONNECTED' || isNetworkInterruptedRef.current)
+      ) {
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'PING' }))
+        } catch {
+          // ignore send error
+        }
+      }
+    }, PING_INTERVAL_MS)
+
     return () => {
       unmounted = true
       connectWsRef.current = null
+      clearInterval(pingTimer)
+      window.removeEventListener('online', triggerInstantReconnect)
+      document.removeEventListener('visibilitychange', handleVisibility)
       if (retryTimer) clearTimeout(retryTimer)
       wsRef.current?.close()
     }
@@ -1672,7 +2621,7 @@ export default function App() {
 
   const handleFilesAdd = useCallback(
     (itemsToAdd: { file: File; isFolderBundle?: boolean; bundleFileCount?: number }[]) => {
-      if (!dcRef.current || itemsToAdd.length === 0) return
+      if (itemsToAdd.length === 0) return
       const toAdd: FileQueueItem[] = []
       const oversizedFiles: string[] = []
 
@@ -1718,12 +2667,16 @@ export default function App() {
         // ── Send QUEUE_ANNOUNCEMENT to peer so receiver sees QUEUED items instantly
         const dc = dcRef.current
         if (dc && dc.readyState === 'open') {
-          dc.send(JSON.stringify({
-            type: 'QUEUE_ANNOUNCEMENT',
-            files: toAdd.map(({ fileId, fileName, fileSize, fileType, isFolderBundle, bundleFileCount }) => ({
-              fileId, fileName, fileSize, fileType, isFolderBundle, bundleFileCount,
-            })),
-          }))
+          try {
+            dc.send(JSON.stringify({
+              type: 'QUEUE_ANNOUNCEMENT',
+              files: toAdd.map(({ fileId, fileName, fileSize, fileType, isFolderBundle, bundleFileCount, fingerprint }) => ({
+                fileId, fileName, fileSize, fileType, isFolderBundle, bundleFileCount, fingerprint,
+              })),
+            }))
+          } catch {
+            // ignore
+          }
         }
 
         processSendQueue()
@@ -1796,109 +2749,410 @@ export default function App() {
     }
   }
 
-  const handlePause = useCallback((fileId: string) => {
-    pausedFileIdsRef.current.add(fileId)
-    setFileQueue((prev) =>
-      prev.map((q) => (q.fileId === fileId ? { ...q, status: 'PAUSED' } : q))
-    )
-    if (dcRef.current && dcRef.current.readyState === 'open') {
-      dcRef.current.send(JSON.stringify({ type: 'FILE_PAUSE', fileId }))
-    }
-  }, [])
+  const handleAllowSave = useCallback(
+    (idOrFingerprint: string) => {
+      let quarantined = quarantinedBlobsRef.current.get(idOrFingerprint)
+      if (!quarantined) {
+        for (const val of quarantinedBlobsRef.current.values()) {
+          if (val.fileId === idOrFingerprint || (val.fingerprint && val.fingerprint === idOrFingerprint)) {
+            quarantined = val
+            break
+          }
+        }
+      }
 
-  const handleResume = useCallback((fileId: string) => {
-    pausedFileIdsRef.current.delete(fileId)
-    setFileQueue((prev) =>
-      prev.map((q) => (q.fileId === fileId ? { ...q, status: 'TRANSFERRING' } : q))
-    )
-    if (roleRef.current === 'TRANSMITTER') {
+      const queueItem = fileQueue.find(
+        (q) => q.fileId === idOrFingerprint || (q.fingerprint && q.fingerprint === idOrFingerprint)
+      )
+
+      if (!quarantined) {
+        const saved = (queueItem?.fingerprint && partialReceiverBuffersRef.current.get(queueItem.fingerprint))
+          || partialReceiverBuffersRef.current.get(idOrFingerprint)
+        if (saved && saved.chunks.length > 0) {
+          const fallbackBlob = new Blob(saved.chunks as BlobPart[], {
+            type: saved.fileType || 'application/octet-stream',
+          })
+          quarantined = {
+            blob: fallbackBlob,
+            fileName: saved.fileName || queueItem?.fileName || 'download',
+            fileId: saved.transferId || queueItem?.fileId || idOrFingerprint,
+            fingerprint: queueItem?.fingerprint,
+          }
+        }
+      }
+
+      if (!quarantined) {
+        const stream = receiverStreamsRef.current.get(idOrFingerprint)
+        if (stream && stream.chunks.length > 0) {
+          const fallbackBlob = new Blob(stream.chunks as BlobPart[], {
+            type: stream.fileType || 'application/octet-stream',
+          })
+          quarantined = {
+            blob: fallbackBlob,
+            fileName: stream.fileName || queueItem?.fileName || 'download',
+            fileId: stream.fileId,
+            fingerprint: stream.fingerprint,
+          }
+        }
+      }
+
+      if (quarantined) {
+        triggerDownload(quarantined.blob, quarantined.fileName)
+        quarantinedBlobsRef.current.delete(quarantined.fileId)
+        if (quarantined.fingerprint) {
+          quarantinedBlobsRef.current.delete(quarantined.fingerprint)
+          partialReceiverBuffersRef.current.delete(quarantined.fingerprint)
+        }
+      }
+
+      quarantinedBlobsRef.current.delete(idOrFingerprint)
+      partialReceiverBuffersRef.current.delete(idOrFingerprint)
+      if (queueItem?.fingerprint) {
+        quarantinedBlobsRef.current.delete(queueItem.fingerprint)
+        partialReceiverBuffersRef.current.delete(queueItem.fingerprint)
+      }
+
+      setFileQueue((prev) =>
+        prev.map((q) =>
+          q.fileId === idOrFingerprint ||
+          (q.fingerprint && q.fingerprint === idOrFingerprint) ||
+          (quarantined && q.fileId === quarantined.fileId)
+            ? { ...q, status: 'COMPLETED', quarantineReason: undefined, progress: 100 }
+            : q
+        )
+      )
+    },
+    [fileQueue]
+  )
+
+  const handleDiscard = useCallback(
+    (idOrFingerprint: string) => {
+      const queueItem = fileQueue.find(
+        (q) => q.fileId === idOrFingerprint || (q.fingerprint && q.fingerprint === idOrFingerprint)
+      )
+      const quarantined = quarantinedBlobsRef.current.get(idOrFingerprint)
+
+      quarantinedBlobsRef.current.delete(idOrFingerprint)
+      if (queueItem?.fingerprint) {
+        quarantinedBlobsRef.current.delete(queueItem.fingerprint)
+        partialReceiverBuffersRef.current.delete(queueItem.fingerprint)
+      }
+      if (quarantined?.fingerprint) {
+        quarantinedBlobsRef.current.delete(quarantined.fingerprint)
+        partialReceiverBuffersRef.current.delete(quarantined.fingerprint)
+      }
+      partialReceiverBuffersRef.current.delete(idOrFingerprint)
+      receiverStreamsRef.current.delete(idOrFingerprint)
+
+      setFileQueue((prev) =>
+        prev.map((q) =>
+          q.fileId === idOrFingerprint ||
+          (q.fingerprint && q.fingerprint === idOrFingerprint) ||
+          (quarantined && q.fileId === quarantined.fileId)
+            ? { ...q, status: 'FAILED', isDiscarded: true, quarantineReason: undefined }
+            : q
+        )
+      )
+    },
+    [fileQueue]
+  )
+
+  const handleForceSave = useCallback(
+    (idOrFingerprint: string) => {
+      let quarantined = quarantinedBlobsRef.current.get(idOrFingerprint)
+      if (!quarantined) {
+        for (const val of quarantinedBlobsRef.current.values()) {
+          if (val.fileId === idOrFingerprint || (val.fingerprint && val.fingerprint === idOrFingerprint)) {
+            quarantined = val
+            break
+          }
+        }
+      }
+
+      const queueItem = fileQueue.find(
+        (q) => q.fileId === idOrFingerprint || (q.fingerprint && q.fingerprint === idOrFingerprint)
+      )
+
+      if (!quarantined) {
+        const saved = (queueItem?.fingerprint && partialReceiverBuffersRef.current.get(queueItem.fingerprint))
+          || partialReceiverBuffersRef.current.get(idOrFingerprint)
+        if (saved && saved.chunks.length > 0) {
+          const fallbackBlob = new Blob(saved.chunks as BlobPart[], {
+            type: saved.fileType || 'application/octet-stream',
+          })
+          quarantined = {
+            blob: fallbackBlob,
+            fileName: saved.fileName || queueItem?.fileName || 'download',
+            fileId: saved.transferId || queueItem?.fileId || idOrFingerprint,
+            fingerprint: queueItem?.fingerprint,
+          }
+        }
+      }
+
+      if (!quarantined) {
+        const stream = receiverStreamsRef.current.get(idOrFingerprint)
+        if (stream && stream.chunks.length > 0) {
+          const fallbackBlob = new Blob(stream.chunks as BlobPart[], {
+            type: stream.fileType || 'application/octet-stream',
+          })
+          quarantined = {
+            blob: fallbackBlob,
+            fileName: stream.fileName || queueItem?.fileName || 'download',
+            fileId: stream.fileId,
+            fingerprint: stream.fingerprint,
+          }
+        }
+      }
+
+      if (quarantined) {
+        triggerDownload(quarantined.blob, quarantined.fileName)
+        quarantinedBlobsRef.current.delete(quarantined.fileId)
+        if (quarantined.fingerprint) {
+          quarantinedBlobsRef.current.delete(quarantined.fingerprint)
+          partialReceiverBuffersRef.current.delete(quarantined.fingerprint)
+        }
+      }
+
+      quarantinedBlobsRef.current.delete(idOrFingerprint)
+      partialReceiverBuffersRef.current.delete(idOrFingerprint)
+      if (queueItem?.fingerprint) {
+        quarantinedBlobsRef.current.delete(queueItem.fingerprint)
+        partialReceiverBuffersRef.current.delete(queueItem.fingerprint)
+      }
+
+      setFileQueue((prev) =>
+        prev.map((q) =>
+          q.fileId === idOrFingerprint ||
+          (q.fingerprint && q.fingerprint === idOrFingerprint) ||
+          (quarantined && q.fileId === quarantined.fileId)
+            ? { ...q, status: 'COMPLETED', isForceSaved: true, quarantineReason: undefined, progress: 100 }
+            : q
+        )
+      )
+    },
+    [fileQueue]
+  )
+
+  const handleRetryTransfer = useCallback(
+    (fileId: string) => {
+      // Abort active stream if any
+      activeTransferAbortRef.current.get(fileId)?.abort()
+      activeTransferAbortRef.current.delete(fileId)
+      activeSendingStreamsRef.current.delete(fileId)
+      inFlightTransfersRef.current.delete(fileId)
+
       const item = outboundQueueRef.current.find((q) => q.fileId === fileId)
-      if (item && item.file && dcRef.current && dcRef.current.readyState === 'open') {
-        const fingerprint = item.fingerprint || getFileFingerprint(item.file)
-        dcRef.current.send(JSON.stringify({
-          type: 'FILE_META',
-          fileId: item.fileId,
-          fingerprint,
-          fileName: item.fileName,
-          fileSize: item.fileSize,
-          fileType: item.fileType,
-          isFolderBundle: item.isFolderBundle,
-          bundleFileCount: item.bundleFileCount,
-        }))
+      if (item) {
+        const targetFingerprint = item.fingerprint || (item.file ? getFileFingerprint(item.file) : '')
+        item.status = 'INTERRUPTED'
+        item.isResumeAttempt = true
+        item.crc32 = undefined
+        item.expectedCrc32 = undefined
+        item.quarantineReason = undefined
+        item.isForceSaved = false
+        item.isDiscarded = false
+
+        const currentProg = fileProgressRef.current.get(fileId)
+        const sent = item.resumedFromOffset || currentProg?.sent || 0
+        const progress = currentProg?.progress || (item.fileSize > 0 ? Math.min(99, Math.round((sent / item.fileSize) * 100)) : 0)
+
+        fileProgressRef.current.set(fileId, { progress, sent, status: 'INTERRUPTED' })
+
+        setFileQueue((prev) =>
+          prev.map((q) =>
+            q.fileId === fileId
+              ? {
+                  ...q,
+                  status: 'INTERRUPTED',
+                  isResumeAttempt: true,
+                  quarantineReason: undefined,
+                  crc32: undefined,
+                  expectedCrc32: undefined,
+                  isForceSaved: false,
+                  isDiscarded: false,
+                }
+              : q
+          )
+        )
+
+        // NEVER send FILE_RESET! Query receiver for byte position and CRC state to append to 100% RAW
+        if (dcRef.current && dcRef.current.readyState === 'open') {
+          try {
+            dcRef.current.send(
+              JSON.stringify({
+                type: 'FILE_META',
+                fileId: item.fileId,
+                fingerprint: targetFingerprint,
+                fileName: item.fileName,
+                fileSize: item.fileSize,
+                fileType: item.fileType,
+                isFolderBundle: item.isFolderBundle,
+                bundleFileCount: item.bundleFileCount,
+                isResumeAttempt: true,
+              })
+            )
+          } catch {
+            // ignore
+          }
+        }
       } else {
-        processSendQueue()
+        // Inbound / Receiver side retry: request missing bytes from sender
+        const queueItem = fileQueue.find((q) => q.fileId === fileId)
+        const fingerprint = queueItem?.fingerprint || ''
+        const saved = fingerprint ? partialReceiverBuffersRef.current.get(fingerprint) : null
+        const offsetBytes = saved ? saved.receivedBytes : 0
+        const receiverCrcState = saved ? saved.crcState : 0
+
+        quarantinedBlobsRef.current.delete(fileId)
+        if (fingerprint) {
+          quarantinedBlobsRef.current.delete(fingerprint)
+        }
+
+        setFileQueue((prev) =>
+          prev.map((q) =>
+            q.fileId === fileId
+              ? {
+                  ...q,
+                  status: 'INTERRUPTED',
+                  quarantineReason: undefined,
+                  crc32: undefined,
+                  expectedCrc32: undefined,
+                  isForceSaved: false,
+                  isDiscarded: false,
+                }
+              : q
+          )
+        )
+
+        if (dcRef.current && dcRef.current.readyState === 'open') {
+          try {
+            dcRef.current.send(
+              JSON.stringify({
+                type: 'FILE_OFFSET_ACK',
+                fileId,
+                fingerprint,
+                offsetBytes,
+                receiverCrcState,
+              })
+            )
+          } catch {
+            // ignore
+          }
+        }
       }
-    } else if (roleRef.current === 'RECEIVER') {
-      if (dcRef.current && dcRef.current.readyState === 'open') {
-        dcRef.current.send(JSON.stringify({ type: 'FILE_RESUME_REQUEST', fileId }))
+
+      scheduleUiSync(true)
+      processSendQueueRef.current?.()
+    },
+    [getFileFingerprint, scheduleUiSync, fileQueue]
+  )
+
+  const handlePauseTransfer = useCallback(
+    (fileId: string) => {
+      const item = outboundQueueRef.current.find((q) => q.fileId === fileId)
+      if (item && item.status === 'TRANSFERRING') {
+        activeTransferAbortRef.current.get(fileId)?.abort()
+        activeTransferAbortRef.current.delete(fileId)
+        activeSendingStreamsRef.current.delete(fileId)
+        inFlightTransfersRef.current.delete(fileId)
+
+        const currentProg = fileProgressRef.current.get(fileId)
+        const sent = currentProg?.sent || item.resumedFromOffset || 0
+        const progress = currentProg?.progress || 0
+
+        item.status = 'PAUSED'
+        item.isResumeAttempt = true
+        item.resumedFromOffset = sent
+        fileProgressRef.current.set(fileId, { progress, sent, status: 'PAUSED' })
+
+        setFileQueue((prev) =>
+          prev.map((q) =>
+            q.fileId === fileId
+              ? { ...q, status: 'PAUSED', resumedFromOffset: sent }
+              : q
+          )
+        )
+        scheduleUiSync(true)
+        processSendQueueRef.current?.()
       }
-    }
-  }, [getFileFingerprint, processSendQueue])
+    },
+    [scheduleUiSync]
+  )
 
-  const handleAllowSave = useCallback((fileId: string) => {
-    const quarantined = quarantinedBlobsRef.current.get(fileId)
-    if (!quarantined) return
-    const url = URL.createObjectURL(quarantined.blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = quarantined.fileName
-    a.click()
-    URL.revokeObjectURL(url)
-    quarantinedBlobsRef.current.delete(fileId)
+  const handleResumeTransfer = useCallback(
+    (fileId: string) => {
+      const item = outboundQueueRef.current.find((q) => q.fileId === fileId)
+      if (item && item.status === 'PAUSED') {
+        item.status = 'INTERRUPTED'
+        item.isResumeAttempt = true
+        const fingerprint = item.fingerprint || (item.file ? getFileFingerprint(item.file) : '')
 
-    setFileQueue((prev) =>
-      prev.map((q) =>
-        q.fileId === fileId ? { ...q, status: 'COMPLETED' } : q
-      )
-    )
-  }, [])
+        if (dcRef.current && dcRef.current.readyState === 'open') {
+          try {
+            dcRef.current.send(
+              JSON.stringify({
+                type: 'FILE_META',
+                fileId: item.fileId,
+                fingerprint,
+                fileName: item.fileName,
+                fileSize: item.fileSize,
+                fileType: item.fileType,
+                isFolderBundle: item.isFolderBundle,
+                bundleFileCount: item.bundleFileCount,
+                isResumeAttempt: true,
+              })
+            )
+          } catch {
+            // ignore
+          }
+        }
 
-  const handleDiscard = useCallback((fileId: string) => {
-    quarantinedBlobsRef.current.delete(fileId)
-    setFileQueue((prev) =>
-      prev.map((q) =>
-        q.fileId === fileId ? { ...q, status: 'FAILED', isDiscarded: true } : q
-      )
-    )
-  }, [])
-
-  const handleForceSave = useCallback((fileId: string) => {
-    const quarantined = quarantinedBlobsRef.current.get(fileId)
-    if (!quarantined) return
-    const url = URL.createObjectURL(quarantined.blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = quarantined.fileName
-    a.click()
-    URL.revokeObjectURL(url)
-    quarantinedBlobsRef.current.delete(fileId)
-
-    setFileQueue((prev) =>
-      prev.map((q) =>
-        q.fileId === fileId ? { ...q, status: 'COMPLETED', isForceSaved: true } : q
-      )
-    )
-  }, [])
+        setFileQueue((prev) =>
+          prev.map((q) =>
+            q.fileId === fileId
+              ? { ...q, status: 'QUEUED' }
+              : q
+          )
+        )
+        scheduleUiSync(true)
+        processSendQueueRef.current?.()
+      }
+    },
+    [getFileFingerprint, scheduleUiSync]
+  )
 
   const handleSendMessage = useCallback(
     (text: string, mode: 'STANDARD' | 'SECRET_BEAM' = 'STANDARD') => {
-      if (!text || !dcRef.current || dcRef.current.readyState !== 'open') return
+      const cleanText = text.trim()
+      if (!cleanText) return
+      if (!dcRef.current || dcRef.current.readyState !== 'open') {
+        setActiveError({ key: 'dcError' })
+        return
+      }
       const timestamp = Date.now()
 
       if (mode === 'SECRET_BEAM') {
         const id = `sb-${timestamp}-${Math.random().toString(36).slice(2, 7)}`
-        dcRef.current.send(JSON.stringify({ type: 'SECRET_BEAM', id, payload: text, timestamp }))
-        setChatMessages((prev) => [
-          ...prev,
-          { id, sender: 'SELF', text, timestamp, type: 'SECRET_BEAM', isShredded: false },
-        ])
+        try {
+          dcRef.current.send(JSON.stringify({ type: 'SECRET_BEAM', id, payload: cleanText, timestamp }))
+          setChatMessages((prev) => [
+            ...prev,
+            { id, sender: 'SELF', text: cleanText, timestamp, type: 'SECRET_BEAM', isShredded: false },
+          ])
+        } catch {
+          setActiveError({ key: 'dcError' })
+        }
       } else {
         const id = `${timestamp}-${Math.random().toString(36).slice(2)}`
-        dcRef.current.send(JSON.stringify({ type: 'CHAT_MSG', id, text, timestamp }))
-        setChatMessages((prev) => [
-          ...prev,
-          { id, sender: 'SELF', text, timestamp, type: 'STANDARD' },
-        ])
+        try {
+          dcRef.current.send(JSON.stringify({ type: 'CHAT_MSG', id, text: cleanText, timestamp }))
+          setChatMessages((prev) => [
+            ...prev,
+            { id, sender: 'SELF', text: cleanText, timestamp, type: 'STANDARD' },
+          ])
+        } catch {
+          setActiveError({ key: 'dcError' })
+        }
       }
     },
     []
@@ -1964,7 +3218,7 @@ export default function App() {
       <div className="w-full max-w-4xl border border-zinc-300 bg-white dark:border-zinc-700/90 dark:bg-zinc-950 rounded-sm shadow-sm dark:shadow-[0_0_25px_rgba(0,0,0,0.85)] flex flex-col min-w-0">
 
         {/* ── Top System Bar ─────────────────────────────────────────── */}
-        <header className="border-b border-zinc-200 dark:border-emerald-500/20 px-3 py-2.5 sm:px-5 sm:py-3.5 bg-zinc-50 dark:bg-zinc-900/60 flex flex-wrap items-center justify-between gap-y-2 gap-x-2 select-none min-w-0 w-full">
+        <header className="border-b border-zinc-200 dark:border-emerald-500/20 px-3 py-2.5 sm:px-5 sm:py-3.5 bg-zinc-50 dark:bg-zinc-900/60 flex items-center justify-between gap-2 select-none min-w-0 w-full">
           <div className="flex items-center gap-2 min-w-0 shrink">
             <div className="w-6 h-6 rounded-none bg-zinc-100 border border-emerald-600/40 text-emerald-700 dark:bg-zinc-900 dark:border-emerald-500/40 flex items-center justify-center dark:text-emerald-400 shadow-xs dark:shadow-[0_0_8px_rgba(16,185,129,0.2)] shrink-0">
               <Shield size={14} strokeWidth={1.75} />
@@ -1976,7 +3230,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center flex-wrap gap-2 sm:gap-3 text-[11px] shrink-0 justify-end">
+          <div className="flex items-center gap-2 sm:gap-3 text-[11px] shrink-0 justify-end">
             <div className="flex items-center gap-1.5 min-w-0">
               {signalingOnline
                 ? <Radio size={14} strokeWidth={1.75} className="text-emerald-700 dark:text-emerald-400 animate-pulse shrink-0" />
@@ -1992,7 +3246,7 @@ export default function App() {
               <Lock size={12} strokeWidth={1.75} className="text-emerald-700/70 dark:text-emerald-500/60 shrink-0" />
               <span className="text-zinc-600 dark:text-zinc-400 tracking-wider text-[10px] sm:text-[11px]">{t.header.tlsDirect}</span>
             </div>
-            <span className="text-zinc-300 dark:text-zinc-700">|</span>
+            <span className="text-zinc-300 dark:text-zinc-700 hidden sm:inline">|</span>
 
             {/* Tactical HUD Visual Mode Toggle [ LIGHT | DARK ] */}
             <div className="flex items-center gap-1 text-[11px] tracking-wider font-mono">
@@ -2001,24 +3255,26 @@ export default function App() {
                 type="button"
                 onClick={() => setTheme('light')}
                 className={`transition-colors cursor-pointer py-1 ${
-                  theme === 'light' ? 'text-emerald-700 font-bold' : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-500 dark:hover:text-zinc-300'
+                  theme === 'light' ? 'text-emerald-700 font-bold dark:text-emerald-400' : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-500 dark:hover:text-zinc-300'
                 }`}
                 title={t.header.themeToggleTitle}
                 aria-label={t.header.themeToggleTitle}
               >
-                {t.header.themeLight}
+                <span className="hidden sm:inline">{t.header.themeLight}</span>
+                <span className="sm:hidden">L</span>
               </button>
               <span className="text-zinc-300 dark:text-zinc-700">|</span>
               <button
                 type="button"
                 onClick={() => setTheme('dark')}
                 className={`transition-colors cursor-pointer py-1 ${
-                  theme === 'dark' ? 'text-emerald-400 font-bold' : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-500 dark:hover:text-zinc-300'
+                  theme === 'dark' ? 'text-emerald-700 font-bold dark:text-emerald-400' : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-500 dark:hover:text-zinc-300'
                 }`}
                 title={t.header.themeToggleTitle}
                 aria-label={t.header.themeToggleTitle}
               >
-                {t.header.themeDark}
+                <span className="hidden sm:inline">{t.header.themeDark}</span>
+                <span className="sm:hidden">D</span>
               </button>
               <span className="text-zinc-400 dark:text-zinc-600">]</span>
             </div>
@@ -2387,21 +3643,21 @@ export default function App() {
                   <span className="text-[10px] text-zinc-400 dark:text-zinc-600">{t.modeB.dropzone.maxFileSize}</span>
 
                   {/* Dual Action Tactical Buttons: + FILES & + FOLDER */}
-                  <div className="flex items-center gap-2 mt-1 w-full max-w-xs justify-center" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex flex-wrap items-center gap-2 mt-2 w-full max-w-sm justify-center" onClick={(e) => e.stopPropagation()}>
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      className="flex-1 py-1 px-2.5 text-[10px] font-mono font-bold uppercase tracking-wider border border-zinc-300 bg-white hover:border-emerald-600 hover:text-emerald-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-emerald-500 dark:hover:text-emerald-400 rounded-sm transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                      className="flex-1 min-w-[130px] py-1.5 px-3 min-h-[38px] text-[10px] sm:text-[11px] font-mono font-bold uppercase tracking-wider border border-zinc-300 bg-white hover:border-emerald-600 hover:text-emerald-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-emerald-500 dark:hover:text-emerald-400 rounded-sm transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs active:scale-95"
                     >
-                      <HardDrive size={11} />
+                      <HardDrive size={12} />
                       <span>{t.modeB.dropzone.btnSelectFiles}</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => folderInputRef.current?.click()}
-                      className="flex-1 py-1 px-2.5 text-[10px] font-mono font-bold uppercase tracking-wider border border-cyan-500/60 bg-cyan-50/50 hover:border-cyan-600 hover:text-cyan-800 text-cyan-700 dark:border-cyan-500/40 dark:bg-cyan-950/30 dark:text-cyan-400 dark:hover:border-cyan-400 rounded-sm transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                      className="flex-1 min-w-[130px] py-1.5 px-3 min-h-[38px] text-[10px] sm:text-[11px] font-mono font-bold uppercase tracking-wider border border-cyan-500/60 bg-cyan-50/50 hover:border-cyan-600 hover:text-cyan-800 text-cyan-700 dark:border-cyan-500/40 dark:bg-cyan-950/30 dark:text-cyan-400 dark:hover:border-cyan-400 rounded-sm transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs active:scale-95"
                     >
-                      <FolderArchive size={11} />
+                      <FolderArchive size={12} />
                       <span>{t.modeB.dropzone.btnSelectFolder}</span>
                     </button>
                   </div>
@@ -2435,7 +3691,10 @@ export default function App() {
                 />
 
                 {/* File queue list with Industrial Scrollbar + auto-scroll */}
-                <div className="industrial-scrollbar flex-1 space-y-2 min-h-[90px] max-h-[260px] sm:max-h-[320px] overflow-y-auto min-w-0">
+                <div
+                  className="industrial-scrollbar flex-1 space-y-2 min-h-[90px] max-h-[260px] sm:max-h-[340px] lg:max-h-[380px] overflow-y-auto min-w-0"
+                  style={{ WebkitOverflowScrolling: 'touch' }}
+                >
                   {fileQueue.length === 0 ? (
                     <div className="h-full flex flex-col items-center justify-center text-center py-6">
                       <FileX2 size={20} strokeWidth={1.75} className="text-zinc-400 dark:text-zinc-700 mb-2" />
@@ -2445,6 +3704,7 @@ export default function App() {
                     fileQueue.map((item) => (
                       <FileQueueRow
                         key={item.fileId}
+                        id={item.fileId}
                         fileName={item.fileName}
                         fileSize={item.fileSize}
                         progress={item.progress}
@@ -2452,6 +3712,8 @@ export default function App() {
                         direction={item.direction}
                         crc32={item.crc32}
                         expectedCrc32={item.expectedCrc32}
+                        receivedBytes={item.receivedBytes}
+                        totalBytes={item.totalBytes}
                         quarantineReason={item.quarantineReason}
                         isForceSaved={item.isForceSaved}
                         isDiscarded={item.isDiscarded}
@@ -2462,8 +3724,9 @@ export default function App() {
                         onAllowSave={() => handleAllowSave(item.fileId)}
                         onDiscard={() => handleDiscard(item.fileId)}
                         onForceSave={() => handleForceSave(item.fileId)}
-                        onPause={() => handlePause(item.fileId)}
-                        onResume={() => handleResume(item.fileId)}
+                        onRetry={() => handleRetryTransfer(item.fileId)}
+                        onPause={() => handlePauseTransfer(item.fileId)}
+                        onResume={() => handleResumeTransfer(item.fileId)}
                         t={t.modeB.queue}
                       />
                     ))
@@ -2535,7 +3798,7 @@ export default function App() {
 
         {/* ── Integrated Telemetry Footer ──────────────────────────────── */}
         <footer className="border-t border-zinc-200 bg-zinc-50 dark:border-zinc-700/90 dark:bg-zinc-900/50 grid grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-zinc-200 dark:divide-zinc-700/90 min-w-0 w-full">
-          <div className="px-3.5 py-2.5 sm:px-4 sm:py-3 flex items-center gap-2 sm:gap-2.5 min-w-0">
+          <div className="px-3.5 py-2.5 sm:px-4 sm:py-3 flex items-center gap-2 sm:gap-2.5 min-w-0 border-r border-zinc-200 dark:border-zinc-700/90 sm:border-r-0">
             <Network size={14} strokeWidth={1.75} className="text-zinc-400 dark:text-zinc-500 shrink-0" />
             <div className="min-w-0">
               <div className="text-[9px] uppercase tracking-wider text-zinc-500 dark:text-zinc-600 truncate">{t.footer.architectureLabel}</div>
@@ -2549,7 +3812,7 @@ export default function App() {
               <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 truncate">{t.footer.cipherValue}</div>
             </div>
           </div>
-          <div className="px-3.5 py-2.5 sm:px-4 sm:py-3 flex items-center gap-2 sm:gap-2.5 min-w-0">
+          <div className="px-3.5 py-2.5 sm:px-4 sm:py-3 flex items-center gap-2 sm:gap-2.5 min-w-0 border-r border-zinc-200 dark:border-zinc-700/90 sm:border-r-0">
             <HardDrive size={14} strokeWidth={1.75} className="text-zinc-400 dark:text-zinc-500 shrink-0" />
             <div className="min-w-0">
               <div className="text-[9px] uppercase tracking-wider text-zinc-500 dark:text-zinc-600 truncate">{t.footer.bufferLabel}</div>
