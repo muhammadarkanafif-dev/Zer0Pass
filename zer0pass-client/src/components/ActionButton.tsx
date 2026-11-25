@@ -24,37 +24,35 @@ export function ActionButton({
 }: ActionButtonProps) {
   const isDisabled = disabled || isLoading
 
-  // ── Variant styles — tactical hard-glow hover system (Light & Dark) ────
   const variantStyles: Record<string, string> = {
     primary: isDisabled
-      ? 'bg-zinc-200 text-zinc-400 border border-zinc-300 dark:bg-zinc-800 dark:text-zinc-600 dark:border-zinc-700/50 opacity-40 cursor-not-allowed'
+      ? 'bg-zinc-200 text-zinc-400 border border-zinc-200 dark:bg-zinc-800 dark:text-zinc-600 dark:border-zinc-700/50 cursor-not-allowed'
       : [
-        'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-zinc-950 font-bold',
-        'border border-emerald-700 dark:border-emerald-400',
-        'hover:bg-emerald-500 hover:text-white dark:hover:bg-emerald-400 dark:hover:text-black dark:hover:border-emerald-200',
-        'shadow-sm hover:shadow-[0_0_12px_rgba(16,185,129,0.35)] dark:hover:shadow-[0_0_16px_rgba(16,185,129,0.55)]',
-        'active:translate-y-[1px] active:shadow-[0_0_8px_rgba(16,185,129,0.35)]',
-        'cursor-pointer',
+        'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-zinc-950 font-semibold',
+        'border border-emerald-500 dark:border-emerald-400',
+        'hover:bg-emerald-500 dark:hover:bg-emerald-400',
+        'shadow-[0_4px_14px_0_rgba(16,185,129,0.38),0_2px_4px_rgba(0,0,0,0.08)]',
+        'hover:shadow-[0_6px_20px_rgba(16,185,129,0.48),0_4px_8px_rgba(0,0,0,0.12)]',
+        'dark:shadow-[0_0_24px_rgba(16,185,129,0.45),0_4px_12px_rgba(0,0,0,0.5)]',
+        'dark:hover:shadow-[0_0_32px_rgba(16,185,129,0.65),0_6px_16px_rgba(0,0,0,0.7)]',
+        'active:scale-[0.99] cursor-pointer transition-all duration-150',
       ].join(' '),
     secondary: isDisabled
-      ? 'bg-zinc-100 text-zinc-400 border border-zinc-300 dark:bg-zinc-900/30 dark:text-zinc-600 dark:border-zinc-800/80 opacity-40 cursor-not-allowed'
+      ? 'bg-zinc-100 text-zinc-400 border border-zinc-200 dark:bg-zinc-900/40 dark:text-zinc-600 dark:border-zinc-800 cursor-not-allowed'
       : [
-        'bg-zinc-100 text-emerald-800 dark:bg-zinc-900 dark:text-emerald-400',
-        'border border-emerald-600/60 dark:border-emerald-500/50',
-        'hover:bg-emerald-600 hover:text-white dark:hover:bg-emerald-500 dark:hover:text-zinc-950 dark:hover:border-emerald-300',
-        'shadow-xs hover:shadow-[0_0_12px_rgba(16,185,129,0.25)] dark:hover:shadow-[0_0_14px_rgba(16,185,129,0.45)]',
-        'active:translate-y-[1px] active:shadow-[0_0_8px_rgba(16,185,129,0.25)]',
-        'cursor-pointer',
+        'bg-white text-zinc-800 dark:bg-zinc-800 dark:text-zinc-100 font-medium',
+        'border border-zinc-300 dark:border-zinc-700',
+        'hover:bg-zinc-50 dark:hover:bg-zinc-700/80 hover:border-zinc-400 dark:hover:border-zinc-600',
+        'shadow-xs dark:shadow-[0_2px_8px_rgba(0,0,0,0.35)] hover:shadow-sm',
+        'active:scale-[0.99] cursor-pointer transition-all duration-150',
       ].join(' '),
     danger: isDisabled
-      ? 'bg-zinc-100 text-zinc-400 border border-zinc-300 dark:bg-zinc-900/30 dark:text-zinc-600 dark:border-zinc-800/80 opacity-40 cursor-not-allowed'
+      ? 'bg-zinc-100 text-zinc-400 border border-zinc-200 dark:bg-zinc-900/40 dark:text-zinc-600 dark:border-zinc-800 cursor-not-allowed'
       : [
-        'bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-400',
-        'border border-red-400/80 dark:border-red-500/60',
-        'hover:bg-red-600 hover:text-white dark:hover:bg-red-500 dark:hover:text-zinc-950 dark:hover:border-red-300',
-        'shadow-xs hover:shadow-[0_0_12px_rgba(239,68,68,0.3)] dark:hover:shadow-[0_0_16px_rgba(239,68,68,0.55)]',
-        'active:translate-y-[1px] active:shadow-[0_0_8px_rgba(239,68,68,0.3)]',
-        'cursor-pointer',
+        'bg-red-50 text-red-600 dark:bg-red-950/40 dark:text-red-400 font-medium',
+        'border border-red-200 dark:border-red-900/60',
+        'hover:bg-red-600 hover:text-white dark:hover:bg-red-500 dark:hover:text-zinc-950',
+        'shadow-xs hover:shadow-[0_4px_14px_rgba(239,68,68,0.3)] dark:shadow-[0_0_16px_rgba(239,68,68,0.35)] dark:hover:shadow-[0_0_24px_rgba(239,68,68,0.5)] active:scale-[0.99] cursor-pointer transition-all duration-150',
       ].join(' '),
   }
 
@@ -64,20 +62,19 @@ export function ActionButton({
       disabled={isDisabled}
       onClick={onClick}
       className={[
-        'min-h-[42px] py-2.5 px-3 sm:px-4 rounded-sm font-semibold text-xs tracking-wider uppercase',
-        'text-center leading-tight break-words min-w-0',
-        'transition-all duration-100 ease-out',
-        'flex items-center justify-center gap-2',
+        'min-h-[42px] py-2 px-4 rounded-lg text-xs sm:text-sm font-medium tracking-tight',
+        'transition-all duration-150 ease-out',
+        'inline-flex items-center justify-center gap-2 select-none',
         variantStyles[variant],
         className,
       ].join(' ')}
     >
       {isLoading ? (
-        <Loader2 size={16} strokeWidth={1.75} className="animate-spin shrink-0" />
+        <Loader2 size={15} strokeWidth={1.75} className="animate-spin shrink-0" />
       ) : (
-        <Icon size={16} strokeWidth={1.75} className="shrink-0" />
+        <Icon size={15} strokeWidth={1.75} className="shrink-0" />
       )}
-      <span className="text-center leading-tight break-words">{label}</span>
+      <span>{label}</span>
     </button>
   )
 }
