@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "master", "develop"]
+  pull_request:
+    branches: ["main", "master"]
+
+jobs:
+  # ── Client: TypeScript, Lint, Unit Tests, Build ───────────────────────────
+  client-ci:
+    name: "Client (Node ${{ matrix.node }})"
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ["20", "22"]
+    defaults:
+      run:
+        working-directory: zer0pass-client
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "${{ matrix.node }}"
+          cache: "npm"
+          cache-dependency-path: zer0pass-client/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript type check
+        run: npx tsc --noEmit
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+
+  # ── Server: Syntax check, Integration Security Tests ───────────────────────
+  server-ci:
+    name: "Server (Node ${{ matrix.node }})"
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ["20", "22"]
+    defaults:
+      run:
+        working-directory: zer0pass-server
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "${{ matrix.node }}"
+          cache: "npm"
+          cache-dependency-path: zer0pass-server/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Syntax check
+        run: node --check server.js
+
+      - name: Integration security tests
+        run: npm test
+
+  # ── Repository Hygiene: No secrets in Git history or working tree ──────────
+  repo-hygiene:
+    name: "Repository hygiene"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check no real .env, key, or node_modules in Git history
+        run: |
+          if git log --all --name-only --pretty=format: | grep -E '(^|/)\.env(\.[^/]+)?$|\.pem$|\.key$|(^|/)node_modules/' | grep -v '\.env\.example$'; then
+            echo "FAIL: Sensitive file or dependency artifact found in Git history"
+            exit 1
+          fi
+          echo "PASS: No sensitive files found in Git history"
+
+      - name: Check no real .env tracked in working tree
+        run: |
+          if git ls-files | grep -E '(^|/)\.env(\.[^/]+)?$|\.pem$|\.key$|(^|/)node_modules/' | grep -v '\.env\.example$'; then
+            echo "FAIL: Sensitive file is tracked in working tree"
+            exit 1
+          fi
+          echo "PASS: No sensitive files tracked in working tree"
