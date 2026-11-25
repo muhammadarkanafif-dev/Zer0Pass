@@ -10,13 +10,22 @@ node_modules/
 # Production & Development Builds
 dist/
 dist-ssr/
+dist-test/
 build/
 *.tsbuildinfo
 
-# Environment & Local Secrets
+# Environment & Local Secrets (never commit actual .env files)
 .env
 .env.local
 .env.*.local
+# Allow .env.example files to be tracked
+!.env.example
+
+# Key / Certificate files
+*.pem
+*.key
+*.crt
+*.p12
 
 # IDE, Editor & Workspace Configurations
 .vscode/
