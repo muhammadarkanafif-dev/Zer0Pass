@@ -315,6 +315,38 @@ Pada Zer0Pass v2.0 (Gelombang 2), sistem antarmuka dan mesin transfer diperluas 
 - **3-Second Application Ping:** Klien memancarkan `{ type: 'PING' }` setiap 3 detik ke server saat berada di Mode B. Server membalas dengan `{ type: 'PONG' }`. Putusnya jaringan terdeteksi dalam waktu < 3 detik tanpa menunggu timeout TCP lambat browser.
 - **Rolling CRC32 Checkpoints:** Checkpoint `{ offsetBytes: crcState }` dicatat pada setiap kelipatan chunk. Pada saat pelanjutan (`FILE_OFFSET_ACK`), pengirim langsung mengambil `crcState` dari checkpoint dalam waktu < 1ms tanpa perlu membaca ulang berkas dari byte 0.
 
+## 17. Gelombang 3 UI/UX Architecture: Burn-After-Read Vault, Forensic Watermark & RAW 4K Screen-Cast
+
+### A. Burn-After-Read Vault & Dynamic Forensic Watermark Flow
+1. **Dropzone Mode Switch & TTL Selector:**
+   - Di dalam dropzone, pengguna dapat beralih antara `[ MODE: NORMAL (SIMPAN DISK) ]` dan `[ MODE: BURN VAULT (RAM-ONLY) ]`.
+   - Saat mode Burn Vault aktif, pemilih masa aktif (*TTL Selector*) muncul: `15s`, `30s`, `60s`, `180s`.
+2. **Kartu Antrean & Penolakan Auto-Download:**
+   - Berkas Burn Vault yang selesai ditransfer ditandai dengan badge oranye/merah taktis: `[ BURN-AFTER-READ VAULT // RAM-ONLY // TTL: XXs ]`.
+   - Sistem menolak pemanggilan `triggerDownload`, menyimpan Blob murni di memori RAM, dan menyediakan tombol mencolok:
+     - `[ BUKA BRANKAS & MULAI TIMER / OPEN BURN VAULT ]`
+     - `[ BAKAR SEKARANG / INCINERATE ]`
+3. **Penampil Layar Penuh Anti-Bocor (`BurnVaultModal`):**
+   - **Hitung Mundur Mematikan:** Membuka brankas memulai timer visual dan progress bar yang menyusut ke 0.
+   - **Multi-Format In-Memory Renderer:** Menampilkan Gambar (klik kanan mati, drag dinonaktifkan), Teks/Kode/Env (terminal `pre/code` dengan sintaks bersih), atau PDF/Media dengan kontrol unduh disembunyikan.
+   - **Dynamic Forensic Watermark:** Pola teks diagonal berulang memancarkan Room ID, viewer device fingerprint, dan live UTC clock untuk mencegah rekaman kamera fisik.
+   - **Anti-Screenshot / Focus Shield:** Begitu jendela kehilangan fokus (`blur`, `visibilitychange`) atau pengguna menekan kombinasi tangkapan layar (`PrintScreen`, `Ctrl+P`, dll.), layar seketika ditutup perisai `[ ANTI-CAPTURE SHIELD ACTIVE ]`.
+   - **Incineration Permanen:** Saat timer habis atau tombol `[ INCINERATE NOW ]` ditekan, blob dan URL objek dimusnahkan seketika dari RAM (`URL.revokeObjectURL`), kartu di kedua perangkat berganti menjadi `[ INCINERATED // ZERO BYTES REMAINING IN RAM ]`.
+
+### B. RAW 4K Screen-Cast (Unthrottled P2P Display Streaming)
+1. **Pemicu Siaran Taktis:**
+   - Tombol `[ RAW SCREEN-CAST (4K/60FPS) ]` di bar navigasi Mode B.
+   - Deteksi peramban pintar: desktop/laptop memicu `navigator.mediaDevices.getDisplayMedia`, sedangkan mobile menampilkan notifikasi edukatif bahwa ponsel bertindak sebagai *4K Viewer*.
+2. **Panggung Layar Interaktif (`ScreenCastStage`):**
+   - Mengudara seketika di bagian atas Mode B begitu media track diterima.
+   - Kontrol panggung: `[ FULLSCREEN ]`, saklar `[ FIT LAYAR vs 1:1 PIXEL ASLI ]`, dan tombol penghenti siaran `[ STOP CAST ]`.
+
+### C. Hotfix Responsivitas Chat Mobile
+1. **Pemisahan Bar Kontrol Mode:** Kontrol `STANDARD`, `SECRET BEAM`, dan `BEAM CLIPBOARD` diletakkan di bar tersendiri di atas baris input agar tidak berdesakan di layar HP 360px.
+2. **Input Ramah Sentuh:** Menggunakan font minimal 16px (`text-base sm:text-xs`) untuk mematikan auto-zoom paksa iOS/Android, serta tombol `[ SEND ]` berkemampuan `touch-manipulation` dengan tinggi sentuh minimal 42px.
+3. **Dual Smooth Scrolling:** Menjamin pesan baru langsung terlihat di viewport pesan secara otomatis.
+
+
 
 
 

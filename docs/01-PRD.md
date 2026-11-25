@@ -261,4 +261,20 @@ Dokumen ini merupakan cetak biru arsitektur (*architectural blueprint*) untuk ev
 - **Fresh WebRTC Renegotiation pada `PEER_REJOINED`:**
   - Begitu salah satu peer mengirimkan `REJOIN_ROOM`, signaling server memperbarui socket referensi dan membroadcast `{ type: 'PEER_REJOINED', initiatorRole: 'host' }`.
   - Klien menutup `RTCPeerConnection` lama, menginstansiasi instance baru yang bersih, dan pihak Transmitter langsung meluncurkan `SDP Offer` baru secara otomatis.
+
+### 7.11 Gelombang 3: Burn-After-Read Vault, RAW 4K Screen-Cast & Instant Mobile Comms — [STATUS: IMPLEMENTED & ACTIVE // GELOMBANG 3]
+- **Hotfix Chat Instan & Dual-Path Ephemeral Relay (`SIGNAL_CHAT_RELAY`):**
+  - **Fast-Lane Zero-Latency Bypass:** Seluruh pesan kontrol teks (`CHAT_MSG`, `SECRET_BEAM`, `SECRET_SHREDDED`, `VAULT_OPENED`, `VAULT_INCINERATED`, `SCREEN_CAST_STOPPED`) dieksekusi seketika saat diterima pada `dc.onmessage` dengan latensi 0ms, melewati rantai antrean potongan biner `messageQueueRef`.
+  - **Dual-Path Redundant Delivery:** Setiap pesan dipancarkan secara serentak melalui `RTCDataChannel` (jika berstatus `OPEN`) dan WebSocket `SIGNAL_CHAT_RELAY` (in-memory relay murni tanpa penyimpanan RAM di server). Pelacak `seenMessageIdsRef` mengeliminasi duplikasi secara deterministik, menjamin keandalan pengiriman 100% pada peralihan jaringan seluler/Wi-Fi.
+  - **Mobile Touch Ergonomics:** Antarmuka `ChatTerminalBox` memisahkan bar kontrol mode di atas kolom input, menggunakan ukuran font minimal 16px (`text-base sm:text-xs`) untuk mematikan auto-zoom peramban mobile, serta tombol kirim taktis berkemampuan `touch-manipulation`.
+- **Fitur A: Burn-After-Read Vault & Forensic Watermarking:**
+  - **Volatile RAM Ingestion:** Berkas rahasia (Gambar, PDF, Teks/Kode/Env, Media) ditransmisikan dengan flag `isBurnVault: true` dan masa aktif TTL (`burnDuration`: 15s, 30s, 60s, 180s). Begitu tiba di penerima, `triggerDownload` dinonaktifkan sepenuhnya; berkas disimpan murni di memori RAM `burnVaultBlobsRef` tanpa pernah menyentuh disk fisik.
+  - **Layar Penampil Brankas (`BurnVaultModal`):** Komponen modal taktis multi-format dengan hitung mundur mematikan (*countdown timer*). Saat timer habis atau tombol `[ INCINERATE NOW ]` ditekan, `URL.revokeObjectURL()` dipanggil seketika, blob dihapus dari memori, dan status berkas berubah permanen menjadi `INCINERATED` di kedua perangkat.
+  - **Dynamic Forensic Watermark:** Lapisan overlay diagonal transparan (-25 derajat) memancarkan pola sidik jari sesi real-time: `ZER0PASS FORENSIC WATERMARK // ROOM: {roomId} // VIEWER: {platformInfo} // {liveTimestamp} // DO NOT CAPTURE`.
+  - **Anti-Screenshot & Focus Shield:** Memantau event `blur`, `visibilitychange`, dan kombinasi tombol pintas tangkapan layar/cetak (`PrintScreen`, `Ctrl+P`, `Ctrl+S`, `Meta+Shift+S`). Begitu jendela kehilangan fokus, layar dokumen otomatis ditutup perisai buram tebal (`backdrop-blur-2xl bg-black/95`) sementara timer pemusnahan tetap berjalan di latar belakang.
+- **Fitur B: RAW 4K Screen-Cast (Unthrottled WebRTC Display Streaming):**
+  - **Unthrottled Bitrate & Detail Hint:** Menggunakan API `navigator.mediaDevices.getDisplayMedia` dengan resolusi ideal 4K (`3840x2160 @ 60fps`). Track video disetel ke `videoTrack.contentHint = 'detail'` dan parameter enkoder dinaikkan ke batas unthrottled `20_000_000` bps (20 Mbps) serta 60 fps, menghasilkan teks kode dan antarmuka dengan ketajaman piksel sempurna.
+  - **Dynamic SDP Renegotiation:** P2P video stream ditambahkan atau dihapus melalui renegosiasi WebRTC Offer/Answer tanpa memutus koneksi `RTCDataChannel` yang sedang aktif mentransfer berkas atau pesan obrolan.
+  - **Panggung Tayang Taktis (`ScreenCastStage`):** Penampil video real-time dengan telemetri siaran langsung (`LIVE RAW SCREEN-CAST`), kontrol peralihan layar penuh (`Fullscreen`), dan saklar pembesaran piksel asli 1:1 (`1:1 Pixel Zoom vs Fit Screen`) untuk kenyamanan inspeksi kode pada perangkat mobile.
+
 

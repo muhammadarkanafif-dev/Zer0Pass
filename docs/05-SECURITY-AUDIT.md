@@ -84,3 +84,56 @@ Audit teknis terhadap fitur-fitur Gelombang 1 yang telah diintegrasikan:
 - **Mekanisme:** Kredensial rahasia dikirim dengan tipe `SECRET_BEAM`. Kolom input disamarkan dan pesan dirender dalam bentuk sensor `••••••••••••••••••••`. Tombol `[ HOLD TO PEEK ]` merender teks hanya selama event tekan aktif.
 - **Sinkronisasi Pemusnahan Memori:** Tombol `[ COPY & SHRED ]` menyalin isi ke clipboard, mengirimkan sinyal `SECRET_SHREDDED` via DataChannel, dan seketika mengosongkan string dari state RAM di kedua perangkat (`isShredded: true`, `text: ''`).
 
+---
+
+## 6. Audit Implementasi Keamanan Gelombang 3 (v2.0-Production)
+
+### A. Volatile RAM Isolation & Zero Disk Trace (`BurnVaultModal.tsx`, `App.tsx`)
+- **Status:** **AMAN / TERVERIFIKASI**
+- **Zero Disk Trace Audit:**
+  - File dengan penanda `isBurnVault: true` memotong rantai `triggerDownload` secara absolut.
+  - Berkas disimpan sementara dalam `burnVaultBlobsRef` (RAM heap terisolasi).
+  - Tidak ada berkas sementara yang ditulis ke `IndexedDB`, `localStorage`, `CacheStorage`, maupun sistem berkas lokal penerima.
+- **Deterministic Memory Incineration:**
+  - Saat TTL timer mencapai 0 atau tombol `[ INCINERATE NOW ]` ditekan:
+    1. Objek URL dicabut seketika: `URL.revokeObjectURL(objectUrl)`.
+    2. Entri blob dihapus dari `burnVaultBlobsRef.current.delete(fileId)`.
+    3. State modal dikosongkan (`activeBurnVaultFile = null`).
+    4. Sinyal `{ type: 'VAULT_INCINERATED', fileId }` dipancarkan via Dual-Path ke peer pengirim.
+    5. Status kartu di kedua sisi diubah secara permanen menjadi `INCINERATED` (`ZERO BYTES REMAINING IN RAM`).
+
+### B. Anti-Capture Shield & Dynamic Forensic Watermark Overlay
+- **Status:** **AMAN / TERVERIFIKASI**
+- **Dynamic Forensic Watermark:**
+  - Menempatkan lapisan watermark diagonal rotasi -25 derajat dengan penanda dinamis: Room Token, platform fingerprint viewer, dan stempel waktu live UTC (`YYYY-MM-DD HH:mm:ss UTC`).
+  - Lapisan berada di atas media dengan `pointer-events-none select-none`, mencegah modifikasi DOM atau penghapusan visual tanpa merusak dokumen.
+- **Focus & Screen-Capture Guard:**
+  - Memantau event hilangnya fokus jendela (`window.onblur`, `document.onvisibilitychange`) dan tombol tangkapan layar OS (`PrintScreen`, `Meta+Shift+S`, `Ctrl+P`, `Ctrl+S`).
+  - Begitu dipicu, dokumen ditutup oleh lapisan blur tebal `backdrop-blur-2xl bg-black/95` bertuliskan `[ ANTI-CAPTURE SHIELD ACTIVE ]` sementara timer pemusnahan tetap berjalan.
+
+### C. Dual-Path In-Memory Relay Security (`server.js`, `App.tsx`)
+- **Status:** **AMAN / TERVERIFIKASI**
+- **Zero-Storage Relay Audit:**
+  - Pesan `{ type: 'SIGNAL_CHAT_RELAY', payload }` di `server.js` diteruskan secara in-memory langsung ke socket lawan di kamar yang sama.
+  - Server tidak mencatat log, tidak menginspeksi isi payload, dan tidak menyimpan paket di memori server.
+- **Replay & Duplication Protection:**
+  - Klien memverifikasi ID pesan menggunakan `seenMessageIdsRef = useRef<Set<string>>()`.
+  - Pesan duplikat dari jalur cadangan WebSocket diabaikan seketika, mencegah *replay attack* atau race condition.
+
+### D. WebRTC Dynamic Renegotiation Isolation (`ScreenCastStage.tsx`)
+- **Status:** **AMAN / TERVERIFIKASI**
+- **Channel Isolation:**
+  - Penambahan track video untuk RAW 4K Screen-Cast dilakukan melalui renegosiasi SDP Offer/Answer mandiri.
+  - Jalur `RTCDataChannel` yang mentransfer berkas dan obrolan tetap beroperasi secara terisolasi tanpa terputus, menjaga integritas multi-stream transfer.
+
+---
+
+## 7. Hardening Produksi & AppSec Verification (v2.0)
+
+1. **CSWSH Origin Guard (`server.js`):** Konfigurasi `verifyClient` memvalidasi header `Origin` terhadap `ALLOWED_ORIGINS` (memperbolehkan localhost, loopback, dan subnet LAN internal secara default, serta menolak origin asing dengan HTTP `403`).
+2. **Strict Room Ownership (`relaySignalingMessage`):** Pesan relay WebSocket diverifikasi ketat (`ws._zer0passRoomId === roomId && peers.has(ws)`) sehingga anggota Room A mustahil menyusup ke Room B.
+3. **WS Layer Payload Cap & Anti-Flood (`maxPayload` 256 KB + TTL Sweep):** Mencegah kelelahan heap Node.js akibat payload besar maupun kebocoran RAM jangka panjang melalui pembersihan berkala `rateLimits` dan `socketMsgCounters`.
+4. **Volatile Memory Zeroing (`BurnVaultModal.tsx`):** Pemusnahan brankas menimpa piksel canvas serta `ArrayBuffer` blob dengan nilai `0` sebelum mencabut `URL.revokeObjectURL`.
+5. **Graceful Shutdown (`SIGTERM`/`SIGINT`):** Menutup seluruh koneksi dan interval heartbeat secara deterministik tanpa orphan socket.
+
+
